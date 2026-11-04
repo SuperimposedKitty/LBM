@@ -21,6 +21,7 @@ struct SinglePhaseOptions {
     bool interpolated_walls = false;
     bool periodic_x = false;
     bool periodic_z = false;
+    bool regularized_inlet = false; // 仅在速度入口重构后投影到二阶矩，默认保持原边界。
 };
 
 struct BoundaryDiagnostics {
@@ -42,6 +43,8 @@ struct WallNode {
 
 namespace detail {
 inline void validate_flow_options(const SinglePhaseOptions& o, bool two_d) {
+    if (o.regularized_inlet && o.open_boundary!=OpenBoundaryModel::VelocityPressure)
+        throw std::invalid_argument("Regularized inlet requires velocityPressure boundaries.");
     if (!std::isfinite(o.outlet_density) || o.outlet_density <= 0)
         throw std::invalid_argument("Outlet density must be positive and finite.");
     for (int d = 0; d < 3; ++d)
@@ -70,7 +73,38 @@ inline const Lattice3DDescriptor& flow_lattice2d() {
     return descriptor;
 }
 
-// Zou-He 型未知分布重构；切向修正保证三个动量矩，已知分布保持不变。
+// 二阶 Hermite 投影保持原始零、一、二阶矩，仅去掉高阶非流体模态。
+// 使用原始动量而非 rho*u，避免重复加入 Guo 半步力修正。
+template <class Population>
+void regularize_boundary(Population& f, const Lattice3DDescriptor& l) {
+    double rho=0;
+    std::array<double,3> j{};
+    std::array<std::array<double,3>,3> second{};
+    const int dimensions=l.q==D2Q9::q?2:3;
+    for (int q=0; q<l.q; ++q) {
+        if (!std::isfinite(f[q])) throw std::runtime_error("Non-finite regularized inlet population.");
+        const std::array<int,3> c{l.cx[q],l.cy[q],l.cz[q]};
+        rho+=f[q];
+        for (int a=0; a<dimensions; ++a) {
+            j[a]+=c[a]*f[q];
+            for (int b=0; b<dimensions; ++b) second[a][b]+=c[a]*c[b]*f[q];
+        }
+    }
+    if (!(rho>0) || !std::isfinite(rho)) throw std::runtime_error("Invalid regularized inlet density.");
+    for (int a=0; a<dimensions; ++a) second[a][a]-=rho/3;
+    for (int q=0; q<l.q; ++q) {
+        const std::array<int,3> c{l.cx[q],l.cy[q],l.cz[q]};
+        double value=rho;
+        for (int a=0; a<dimensions; ++a) {
+            value+=3*c[a]*j[a];
+            for (int b=0; b<dimensions; ++b)
+                value+=4.5*(c[a]*c[b]-(a==b?1.0/3:0))*second[a][b];
+        }
+        f[q]=l.w[q]*value;
+    }
+}
+
+// 默认 Zou-He 型重构只补未知分布；可选入口投影会同时更新已知分布。
 template <class Population>
 void reconstruct_x_boundary(Population& f, const Lattice3DDescriptor& l,
                             const SinglePhaseOptions& o, bool inlet,
@@ -111,6 +145,7 @@ void reconstruct_x_boundary(Population& f, const Lattice3DDescriptor& l,
             if (sy > 0) f[q] += l.w[q]*l.cy[q]*(rho*raw[1]-jy)/sy;
             if (sz > 0) f[q] += l.w[q]*l.cz[q]*(rho*raw[2]-jz)/sz;
         }
+    if (inlet && o.regularized_inlet) regularize_boundary(f,l);
 }
 
 inline double reflected_population(double outgoing, double opposite, double behind,

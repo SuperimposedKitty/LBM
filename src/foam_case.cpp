@@ -498,7 +498,7 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
               "contactAngle", "wallAdhesion", "recoloring", "bodyForce", "poreDiameter",
               "darcyDrag", "forchheimerDrag", "acceleration", "openBoundary", "wallBoundary",
               "inletProfile", "maxMach", "densityWarning", "referenceLength", "inletRampTime", "convergence",
-              "pressureProbes"});
+              "pressureProbes", "inletBoundary"});
     const auto model = word(d, "model", "singlePhase"), lattice = word(d, "lattice", "D2Q9"),
                collision = word(d, "collision", "MRT");
     need(model == "singlePhase" || model == "twoPhase", "Unknown LBM model");
@@ -527,6 +527,11 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
          "Precision boundary options currently require singlePhase");
     need(profile=="uniform" || c.initial.two_dimensional,"Parabolic inlet currently requires D2Q9");
     need(profile=="uniform" || open=="velocityPressure","Parabolic inlet requires velocityPressure");
+    const auto inlet_boundary=word(d,"inletBoundary","zouHe");
+    need(inlet_boundary=="zouHe" || inlet_boundary=="regularized","Unknown inletBoundary");
+    need(inlet_boundary!="regularized" || (!c.initial.two_phase && open=="velocityPressure"),
+         "Regularized inlet requires singlePhase velocityPressure");
+    c.single.flow.regularized_inlet=c.single3d.flow.regularized_inlet=inlet_boundary=="regularized";
     c.single.flow.open_boundary=c.single3d.flow.open_boundary=
         open=="legacy"?OpenBoundaryModel::Legacy:OpenBoundaryModel::VelocityPressure;
     c.single.flow.interpolated_walls=c.single3d.flow.interpolated_walls=wall=="interpolated";
@@ -881,6 +886,8 @@ struct FieldReport {
     double mass=0, rho_min=1e100, rho_max=0, speed=0, energy=0, change=0, inlet=0, outlet=0;
     double divergence_rms=0;
     double density_change=0;
+    double inlet_pressure_second_difference=0;
+    std::size_t inlet_pressure_stencils=0;
 };
 
 FieldReport field_report(const FoamSnapshot& s, const FoamSnapshot* previous=nullptr) {
@@ -912,6 +919,21 @@ FieldReport field_report(const FoamSnapshot& s, const FoamSnapshot* previous=nul
         norm+=speed2; r.speed=std::max(r.speed,std::sqrt(speed2));
         r.energy+=0.5*cell.rho*speed2;
         if (cell.boundary==1) r.inlet+=cell.rho*cell.velocity[0];
+        if (cell.boundary==1 && !s.two_phase) {
+            // 切向三点差分只使用同一个连续入口面；绝不跨越固体或入口间隙。
+            for (int axis=1; axis<(s.two_dimensional?2:3); ++axis) {
+                const std::size_t stride=axis==1?static_cast<std::size_t>(s.nx):static_cast<std::size_t>(s.nx)*s.ny;
+                const int count=axis==1?s.ny:s.nz;
+                const auto coordinate=(i/stride)%count;
+                if (coordinate==0 || coordinate+1==static_cast<std::size_t>(count)) continue;
+                const auto& lower=s.cells[i-stride]; const auto& upper=s.cells[i+stride];
+                if (lower.solid || upper.solid || lower.boundary!=1 || upper.boundary!=1) continue;
+                const double scale=s.units.si?s.units.density_scale*std::pow(s.units.velocity_scale(),2)/3:1.0/3;
+                r.inlet_pressure_second_difference=std::max(r.inlet_pressure_second_difference,
+                    scale*std::abs(lower.rho-2*cell.rho+upper.rho));
+                ++r.inlet_pressure_stencils;
+            }
+        }
         if (cell.boundary==2) r.outlet+=cell.rho*cell.velocity[0];
     }
     r.change=previous?std::sqrt(delta/std::max(norm,1e-30)):0;
@@ -962,6 +984,15 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
         static_cast<int>(std::min(static_cast<double>(c.steps),std::ceil(c.inlet_ramp_steps))));
     ConvergenceMonitor convergence(settings);
     FoamRunSummary summary;
+    auto pressure_diagnostics=[&]([[maybe_unused]] const FieldReport& report) {
+        if constexpr (single) {
+            summary.pressure_min=c.initial.units.pressure(report.rho_min);
+            summary.pressure_max=c.initial.units.pressure(report.rho_max);
+            summary.inlet_pressure_second_difference=report.inlet_pressure_second_difference;
+            summary.inlet_pressure_stencils=report.inlet_pressure_stencils;
+        }
+    };
+    pressure_diagnostics(last);
     summary.pressures=initial_pressures;
     auto print_probes=[&](int step, const FoamSnapshot& state) {
         summary.pressures=sample_pressure_probes(state,c.pressure_probes);
@@ -1020,6 +1051,7 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
         if (step % monitor_interval == 0 || step == c.steps) {
             auto current=snapshot();
             const auto report=field_report(current,&previous);
+            pressure_diagnostics(report);
             const double mach=report.speed*std::sqrt(3.0);
             summary.velocity_change=report.change;
             summary.density_change=report.density_change;
@@ -1046,6 +1078,9 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
                               << " Cl_ref=" << d.boundary.obstacle_force[1]/scale;
                 }
                 std::cout << " interpolationFallbacks=" << d.boundary.interpolation_fallbacks;
+                std::cout << " pRange=[" << summary.pressure_min << ',' << summary.pressure_max << ']'
+                          << " inletD2p=" << summary.inlet_pressure_second_difference
+                          << " inletStencils=" << summary.inlet_pressure_stencils;
                 if (std::max(std::abs(report.rho_max-reference_rho),
                              std::abs(report.rho_min-reference_rho))/reference_rho>c.density_warning)
                     std::cout << " WARNING: density variation exceeds densityWarning";

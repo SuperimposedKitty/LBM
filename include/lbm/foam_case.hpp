@@ -36,6 +36,9 @@ struct FoamRunSummary {
     double velocity_change = 0, density_change = 0, force_range = 0;
     double drag = 0, lift = 0, maximum_mach = 0;
     std::vector<double> pressures; // 初始或最后实际计算步的探针压力，SI 为 Pa。
+    double pressure_min = 0, pressure_max = 0;
+    double inlet_pressure_second_difference = 0; // 入口切向三点压力二阶差分最大值，不除以格距平方。
+    std::size_t inlet_pressure_stencils = 0; // 0 表示没有可用入口三点组，不能据此声称没有振荡。
 };
 
 FoamCase read_foam_case(const std::filesystem::path &path);

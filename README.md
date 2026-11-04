@@ -110,13 +110,18 @@ referenceLength 0.004;
 openBoundary velocityPressure;
 wallBoundary interpolated;
 inletProfile uniform;
+inletBoundary zouHe;
 inletRampTime 0.15;
 maxMach 0.1;
 densityWarning 0.01;
 ```
 
-`velocityPressure` 仅重构未知分布：入口 U 固定、rho/p 零梯度；出口 U 零梯度、rho/p 固定。
-`legacy` 保留旧入口/出口算法。`inletProfile parabolic` 仅限二维 velocityPressure 模式，指定入口速度表示平均速度；入口平滑启动也仅用于单相。
+`velocityPressure` 默认仅重构未知分布：入口 U 固定、rho/p 零梯度；出口 U 零梯度、rho/p 固定。
+可选 `inletBoundary regularized` 在入口重构后投影到二阶矩空间，保留质量、原始动量和应力矩，更新全部入口分布以去掉高阶模态。
+该选项仅限单相 velocityPressure，支持 D2Q9/D3Q19/D3Q27；不修改碰撞模型、壁面或出口，不是对输出压力作平滑。
+默认 `zouHe` 保留旧结果；使用 legacy 时请省略 inletBoundary 或保留 zouHe，不支持与 regularized 混用。
+`legacy` 保留旧入口/出口算法。`inletProfile parabolic` 仅限二维 velocityPressure 模式，指定入口速度表示连续抛物剖面的平均速度；入口平滑启动也仅用于单相。
+单元中心采样后的离散平均会有小的积分偏差；完整均匀 H 格高入口的平均因子为 `1+1/(2*H²)`，未静默改变旧剖面的归一化。
 单相 `bodyForce` 为单位体积力，`acceleration` 为加速度，两者相加；SI 模式分别用 N/m³、m/s²，否则为格子单位。
 默认没有体力。通用单相 `maxMach` 在初始及每个内部步检查，超限终止；密度波动在监测步超阈值仅告警，不会伪装成收敛。
 
@@ -178,17 +183,30 @@ convergence
 .\bin\lbm_cylinder_validation.exe
 .\bin\lbm_cylinder_validation.exe --study
 .\bin\lbm_cylinder_validation.exe --fine-study
+.\bin\lbm_cylinder_validation.exe --boundary-study
+.\bin\lbm_cylinder_validation.exe --inlet-profile parabolic --inlet-boundary regularized
 .\bin\lbm_cylinder_validation.exe --diameter 16 --length 6 --end-time 12
 ```
 
 默认运行直径 16 格的单个案例；`--study` 顺序计算直径 8/12/16 格及 12 格、加长至 9D 的出口对照。
-`--fine-study` 则使用 12/16/24 格，以及 16 格、总长 9D 的出口对照。两种研究模式互斥，不能同时指定 diameter/length。
+`--fine-study` 则使用 12/16/24 格，以及 16 格、总长 9D 的出口对照。研究模式互斥，不能同时指定 diameter/length。
 三档均为 Re=18、tau=0.52、相同速度入口/压力出口和 BFL，按扩散尺度减小 dt；它们不是 DFG 2D-1 的完整复现。
 length 表示通道总长与直径之比；同一网格、长度重跑覆盖同名结果。
 结果只写 `result/openfoam/cylinder_validation_d<直径格数>_l<长度比>/lbm.foam`，含初始场。
 控制台 STUDY 行分别给出阻力系数和固定流体点压降的网格差与出口长度敏感性；任一工况未收敛则研究返回错误，不报告有效收敛阶。
 单次验证未收敛也返回非零退出码；通用 `lbm_solver` 的默认按总时间计算行为不变。
 此验证程序直接构造宏观初场调用通用运行器，原有 blockMesh/setFields/solver 文件流程继续保留。
+
+`--boundary-study` 固定 D=16、L=6D，运行均匀/抛物入口与 zouHe/regularized 的四种组合，
+再对抛物+regularized 组合计算 L=9D；只可额外指定 end-time，不允许覆盖剖面或入口算法。
+单次运行及普通/细网格研究可指定 `--inlet-profile uniform|parabolic` 和 `--inlet-boundary zouHe|regularized`。
+非默认组合在结果案例名后加 `_parabolic` 和/或 `_regularized`，避免不同物理边界互相覆盖；默认旧名称不变。
+每次 VALIDATION 行同时记录剖面、入口算法和采样平均速度 sampledMeanU，避免将改变入口工况当成纯网格细化。
+
+单相监测新增 `pRange`、`inletD2p` 和 `inletStencils`，单位与压力场一致（SI 为 Pa）。
+inletD2p 是连续入口上切向三点压力二阶差分绝对值的最大值，不除以格距平方；三维同时检查 y/z 方向。
+它用于观察网格尺度交替起伏，也包含真实曲率，不是压力误差或收敛判据；stencils=0 表示没有可用三点组。
+实测均匀入口下正则化只有限改善，不能代替合理的近壁入口剖面；详细对照与限制见 ACCURACY.md 第 9 节。
 
 ### 固定位置压力探针
 

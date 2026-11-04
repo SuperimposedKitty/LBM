@@ -403,7 +403,7 @@ MRT: m* = m - S*(m-meq) + (I-S/2)*M*G
 
 ### 开放边界与 BFL 曲面
 
-默认 `OpenBoundaryModel::Legacy` 保持旧单相调用的行为。`VelocityPressure` 仅重构迁移后未知的 x 向分布，保留已知分布。
+默认 `OpenBoundaryModel::Legacy` 保持旧单相调用的行为。`VelocityPressure` 默认仅重构迁移后未知的 x 向分布，保留已知分布；可选入口正则化见第 15 节。
 入口指定 u 求 rho，出口指定 rho 求法向 u；使用反向非平衡关系和切向动量修正，使密度与三个动量矩一致。
 加力时重构目标是原始动量 `rho*u-F/2`，体积力和加速度均参与入口密度/出口速度的代数求解。
 文件入口仍仅支持 x 最小端入口、x 最大端出口；`inletProfile parabolic` 仅二维且入口值代表截面平均速度。
@@ -494,3 +494,38 @@ deltaP01  = p[0] - p[1]
 `deltaCp=deltaP/(0.5*rho0*U0^2)` 仅使用参考动压无量纲化，不是圆柱壁面压力系数分布。
 分别对 Cd 和 deltaP 求网格差与出口敏感性；各自差不单调或阶数不可解时输出 unresolved。
 精细网格不会自动消除模型、边界和时间误差，实测值及限制见 ACCURACY.md。
+
+## 15. 可选入口正则化与边界敏感性
+
+`SinglePhaseOptions::regularized_inlet` 默认为 false，对应文件 `inletBoundary zouHe`。
+启用后仅在速度入口完成原有未知分布重构后调用 `detail::regularize_boundary`，
+保留零、一、二阶原始矩，丢弃更高阶的独立格子模态；出口和内部 BGK/MRT 不变。
+公式采用二阶 Hermite 投影思想，参见 [Latt–Chopard 原论文式 (10)](https://arxiv.org/pdf/physics/0506157)。
+本项目实现是“Zou–He 完成分布 + 局部投影”，不是对论文中所有边界应力闭合方式的完整复现。
+
+```text
+rho  = sum_i f_i
+j_a  = sum_i c_ia * f_i
+P_ab = sum_i c_ia * c_ib * f_i
+A_ab = P_ab - rho * delta_ab/3
+f_i_regularized = w_i * [rho + 3*c_ia*j_a
+                        + (9/2)*(c_ia*c_ib-delta_ab/3)*A_ab]
+```
+
+重复的 a/b 对活动空间方向求和。D2Q9/D3Q19/D3Q27 的相应各向同性关系保证低阶矩在舍入误差范围内不变。
+这里 j 是原始分布动量：有 Guo 力时仍满足 j=rho*u-F/2，不能再用 rho*u 替换后重复加半步力。
+投影会修改已知分布，不再具有默认 Zou–He 的“所有已知分布保持不变”性质；
+但相对投影前的密度、动量与二阶矩不变，原有边界质量收支统计仍包含完整重构的增量。
+它不是压力空间平均、不是全域正则化碰撞，也不保证分布正性、任意工况稳定或更高离散阶数。
+
+`inletD2p=max |p_- - 2*p_0 + p_+|` 只使用同一入口面的相邻流体三点；跳过固体和入口间隙。
+二维检查 y，三维检查 y/z；不除以 h²，因而不能跨网格直接当作物理二阶导数比较。
+单位转换直接对密度二阶差分乘压力比例，不受 referencePressure 常量偏移影响。
+`inletStencils` 提示有效样本数；没有入口或没有连续三点时数值为零不代表没有边界误差。
+
+新增测试覆盖三种格子的投影守恒/幂等/平衡态、带力物理动量、出口完全不变，
+以及 BGK/MRT 开放直通道的原入口与新入口速度误差和边界质量收支；还覆盖文件选择、细化保留和非法组合。
+圆柱 `--boundary-study` 的交叉对照分别改变入口形状、数值闭合，最后只加长出口，避免一次改变多个因素。
+抛物与均匀入口是不同物理工况；应比较同一剖面下两种闭合，而不是把二者 Cd 差称为算法误差。
+该设计也遵循边界方法须按工况验证、不能假设某种方法总是最优的原则，见
+[Latt 等直速度边界比较研究](https://journals.aps.org/pre/abstract/10.1103/PhysRevE.77.056703)。
