@@ -1,4 +1,5 @@
 #include "lbm/two_phase_solver.hpp"
+#include "parallel.hpp"
 #include "two_phase_common.hpp"
 #include "color_gradient.hpp"
 
@@ -39,6 +40,7 @@ TwoPhaseSolver::TwoPhaseSolver(int nx, int ny, TwoPhaseConfig config)
     if (nx <= 4 || ny <= 4) {
         throw std::invalid_argument("Two-phase grid dimensions must be greater than 4.");
     }
+    detail::validate_threads(config_.threads);
     detail::validate_phase_model(config_);
     detail::validate_collision_parameters(
         config_.collision_model, config_.tau_a, config_.mrt);
@@ -401,7 +403,7 @@ double TwoPhaseSolver::equilibrium(int direction, double rho, double ux, double 
 }
 
 void TwoPhaseSolver::compute_macroscopic(bool open) {
-    for (int y = 0; y < ny_; ++y) {
+    detail::parallel_for(ny_,config_.threads,[&](int y) {
         for (int x = 0; x < nx_; ++x) {
             const int s = scalar_index(x, y);
             if (solid_[s]) {
@@ -439,11 +441,22 @@ void TwoPhaseSolver::compute_macroscopic(bool open) {
             ux_[s] = momentum_x / rho_[s];
             uy_[s] = momentum_y / rho_[s];
         }
-    }
+    });
     compute_forces(false, open);
 }
 
 void TwoPhaseSolver::compute_shan_chen_forces(bool open) {
+    // 下一步的迁移缓冲区在此时空闲，用前 N 项缓存伪势，避免每条格链重复计算 exp。
+    auto* potential_a=fa_next_.data();
+    auto* potential_b=fb_next_.data();
+    detail::parallel_for(ny_,config_.threads,[&](int y) {
+        const auto begin=static_cast<std::size_t>(y)*nx_;
+        for (auto i=begin;i<begin+nx_;++i) {
+            potential_a[i]=psi(rho_a_[i]);
+            potential_b[i]=psi(rho_b_[i]);
+        }
+    });
+    // 成对累加会写两个端点，按原格链次序串行执行。
     // contact_angle_degrees 通过 cos(theta) 转换为壁面对两相的相反偏好。
     const double contact_angle = config_.contact_angle_degrees * pi / 180.0;
     const double wetting_bias = config_.wall_adhesion_strength * std::cos(contact_angle);
@@ -471,16 +484,16 @@ void TwoPhaseSolver::compute_shan_chen_forces(bool open) {
                 const double cy = static_cast<double>(D2Q9::cy[q]);
                 const double weight = D2Q9::w[q];
                 const double a_to_b =
-                    -config_.interaction_strength * weight * psi(rho_a_[s]) *
-                    psi(rho_b_[neighbor]);
+                    -config_.interaction_strength * weight * potential_a[s] *
+                    potential_b[neighbor];
                 force_ax_[s] += a_to_b * cx;
                 force_ay_[s] += a_to_b * cy;
                 force_bx_[neighbor] -= a_to_b * cx;
                 force_by_[neighbor] -= a_to_b * cy;
 
                 const double b_to_a =
-                    -config_.interaction_strength * weight * psi(rho_b_[s]) *
-                    psi(rho_a_[neighbor]);
+                    -config_.interaction_strength * weight * potential_b[s] *
+                    potential_a[neighbor];
                 force_bx_[s] += b_to_a * cx;
                 force_by_[s] += b_to_a * cy;
                 force_ax_[neighbor] -= b_to_a * cx;
@@ -522,11 +535,11 @@ void TwoPhaseSolver::compute_shan_chen_forces(bool open) {
                 const double cy = static_cast<double>(D2Q9::cy[q]);
                 const double weight = D2Q9::w[q];
                 const double force_a =
-                    -config_.interaction_strength * weight * psi(rho_a_[s]) *
-                    psi(rho_b_[ghost]);
+                    -config_.interaction_strength * weight * potential_a[s] *
+                    potential_b[ghost];
                 const double force_b =
-                    -config_.interaction_strength * weight * psi(rho_b_[s]) *
-                    psi(rho_a_[ghost]);
+                    -config_.interaction_strength * weight * potential_b[s] *
+                    potential_a[ghost];
                 force_ax_[s] += force_a * cx;
                 force_ay_[s] += force_a * cy;
                 force_bx_[s] += force_b * cx;
@@ -535,15 +548,15 @@ void TwoPhaseSolver::compute_shan_chen_forces(bool open) {
         }
     }
 
-    for (int y = 0; y < ny_; ++y) {
+    detail::parallel_for(ny_,config_.threads,[&](int y) {
         for (int x = 0; x < nx_; ++x) {
             const int s = scalar_index(x, y);
             if (solid_[s]) {
                 continue;
             }
 
-            const double psi_a = psi(rho_a_[s]);
-            const double psi_b = psi(rho_b_[s]);
+            const double psi_a = potential_a[s];
+            const double psi_b = potential_b[s];
 
             // 流体-固体黏附力：只统计邻近固体格点，用于体现接触角作用。
             double wall_x = 0.0;
@@ -587,7 +600,7 @@ void TwoPhaseSolver::compute_shan_chen_forces(bool open) {
                 }
             }
         }
-    }
+    });
 }
 
 void TwoPhaseSolver::compute_forces(bool initializing, bool open) {
@@ -598,7 +611,7 @@ void TwoPhaseSolver::compute_forces(bool initializing, bool open) {
     std::fill(force_by_.begin(), force_by_.end(), 0.0);
     if (config_.phase_model == TwoPhaseModel::ShanChen) compute_shan_chen_forces(open);
 
-    for (int y = 0; y < ny_; ++y) {
+    detail::parallel_for(ny_,config_.threads,[&](int y) {
         for (int x = 0; x < nx_; ++x) {
             const int s = scalar_index(x, y);
             if (solid_[s]) continue;
@@ -626,15 +639,16 @@ void TwoPhaseSolver::compute_forces(bool initializing, bool open) {
                 detail::subtract_half_source(fb_.data() + base, detail::guo_source(ux_[s], uy_[s], force_bx_[s], force_by_[s]), D2Q9::q);
             }
         }
-    }
+    });
 }
 
 void TwoPhaseSolver::collide(bool open) {
     const detail::ColorGrid colors{nx_, ny_, 1, rho_a_, rho_b_, solid_, geometry_cells_,
                                    open, config_.contact_angle_degrees * pi / 180.0};
     const auto& lattice = detail::flow_lattice2d();
-    limited_cells_ = 0;
-    for (int y = 0; y < ny_; ++y) {
+    limited_by_row_.resize(ny_);
+    detail::parallel_for(ny_,config_.threads,[&](int y) {
+        std::size_t limited=0;
         for (int x = 0; x < nx_; ++x) {
             const int s = scalar_index(x, y);
             if (solid_[s]) {
@@ -646,7 +660,7 @@ void TwoPhaseSolver::collide(bool open) {
             if (config_.phase_model == TwoPhaseModel::ColorGradient) {
                 const auto base = dist_index(x, y, 0);
                 const auto gradient = colors.gradient(lattice, x, y, 0);
-                limited_cells_ += detail::collide_color(config_, lattice, cell, gradient,
+                limited += detail::collide_color(config_, lattice, cell, gradient,
                     fa_.data() + base, fb_.data() + base);
                 continue;
             }
@@ -680,14 +694,17 @@ void TwoPhaseSolver::collide(bool open) {
                 config_.mrt,
                 source_b,
                 1.0 / config_.tau_b);
-            limited_cells_ += detail::limit_populations(
+            limited += detail::limit_populations(
                 D2Q9::q, population_a, population_b, rho_a_[s]);
             for (int q = 0; q < D2Q9::q; ++q) {
                 fa_[dist_index(x, y, q)] = population_a[q];
                 fb_[dist_index(x, y, q)] = population_b[q];
             }
         }
-    }
+        limited_by_row_[y]=limited;
+    });
+    limited_cells_=0;
+    for (auto count:limited_by_row_) limited_cells_+=count;
 }
 
 void TwoPhaseSolver::recolor() {
@@ -695,7 +712,8 @@ void TwoPhaseSolver::recolor() {
         return;
     }
 
-    std::vector<double> phase(rho_.size(), 0.0);
+    // 伪势已用完；迁移前复用同一缓冲区暂存相场。
+    auto* phase=fa_next_.data();
     for (int y = 0; y < ny_; ++y) {
         for (int x = 0; x < nx_; ++x) {
             const int s = scalar_index(x, y);
@@ -706,7 +724,7 @@ void TwoPhaseSolver::recolor() {
         }
     }
 
-    for (int y = 0; y < ny_; ++y) {
+    detail::parallel_for(ny_,config_.threads,[&](int y) {
         for (int x = 0; x < nx_; ++x) {
             const int s = scalar_index(x, y);
             if (solid_[s]) {
@@ -733,14 +751,13 @@ void TwoPhaseSolver::recolor() {
             detail::recolor_cell(detail::flow_lattice2d(), fa_.data() + base, fb_.data() + base,
                 rho_a_[s], rho_b_[s], {grad_x, grad_y}, config_.recoloring_strength);
         }
-    }
+    });
 }
 
 void TwoPhaseSolver::stream() {
-    std::fill(fa_next_.begin(), fa_next_.end(), 0.0);
-    std::fill(fb_next_.begin(), fb_next_.end(), 0.0);
 
-    for (int y = 0; y < ny_; ++y) {
+    // 每个流体分布恰由上游格点或本格点反弹覆盖；固体分布不参与求矩。
+    detail::parallel_for(ny_,config_.threads,[&](int y) {
         for (int x = 0; x < nx_; ++x) {
             const int s = scalar_index(x, y);
             if (solid_[s]) {
@@ -753,16 +770,16 @@ void TwoPhaseSolver::stream() {
                 if (is_outside(dst_x, dst_y) || solid_[scalar_index(dst_x, dst_y)]) {
                     const int opposite = D2Q9::opposite[q];
                     // 撞到固体壁面或计算域外侧时执行反弹，形成无滑移边界。
-                    fa_next_[dist_index(x, y, opposite)] += fa_[dist_index(x, y, q)];
-                    fb_next_[dist_index(x, y, opposite)] += fb_[dist_index(x, y, q)];
+                    fa_next_[dist_index(x, y, opposite)] = fa_[dist_index(x, y, q)];
+                    fb_next_[dist_index(x, y, opposite)] = fb_[dist_index(x, y, q)];
                     continue;
                 }
 
-                fa_next_[dist_index(dst_x, dst_y, q)] += fa_[dist_index(x, y, q)];
-                fb_next_[dist_index(dst_x, dst_y, q)] += fb_[dist_index(x, y, q)];
+                fa_next_[dist_index(dst_x, dst_y, q)] = fa_[dist_index(x, y, q)];
+                fb_next_[dist_index(dst_x, dst_y, q)] = fb_[dist_index(x, y, q)];
             }
         }
-    }
+    });
 
     fa_.swap(fa_next_);
     fb_.swap(fb_next_);

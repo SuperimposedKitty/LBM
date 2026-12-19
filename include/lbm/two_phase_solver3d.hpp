@@ -43,6 +43,7 @@ struct TwoPhaseConfig3D {
     double surface_tension = 0.01; // 颜色梯度模型的格子单位表面张力
     OpenBoundaryModel open_boundary = OpenBoundaryModel::Legacy;
     double outlet_density = 1.0;
+    int threads = 1;
 };
 
 struct TwoPhaseDiagnostics3D {
@@ -112,6 +113,7 @@ private:
     std::vector<GeometryCell> geometry_cells_;
     bool geometry_initialized_ = false;
     std::size_t limited_cells_ = 0;
+    std::vector<std::size_t> limited_by_plane_;
     std::array<double, 3> interaction_force_balance_{};
 
     std::size_t scalar_index(int x, int y, int z) const;

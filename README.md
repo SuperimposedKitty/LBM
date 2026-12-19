@@ -15,6 +15,7 @@
 - D3Q27 三维液滴撞击与铺展
 - STL/OBJ 导入、三维体素化和简化艇体绕流
 - 单相正则化、中心矩与 D3Q27 累积量碰撞，三种 LES 闭合及绕流、通道、涡衰减验证
+- 二维、三维单相与两相求解器可选 OpenMP 多线程，带独立 CPU 性能基准
 
 所有案例仅按输出间隔保存 OpenFOAM 网格与完整场时间序列，不再生成 SVG，统一写入项目根目录下的 `result` 文件夹。
 `result` 与 `src` 同级；程序使用编译期写入的绝对路径，因此从 VSCode 运行或直接双击 exe 都会输出到同一个位置。
@@ -491,6 +492,33 @@ config_3d.collision_model = lbm::CollisionModel::BGK;
 ```powershell
 .\scripts\test_vs2022.bat
 ```
+
+### CPU 多线程
+
+在案例的 `system/lbmDict` 顶层加入一行，例如：
+
+```text
+threads 8;
+```
+
+默认 1 线程。只改线程数时，已有网格和初场无需重新生成，直接运行
+`bin\lbm_solver.exe -case cases\hull3d` 即可。启动信息中的 `threads` 为请求数，
+实际并行度还受网格行数、层数和 OpenMP 运行时限制。先比较 1、4、8 线程的
+`fluidMLUPS`；小网格可能受同步开销影响，线程越多不一定越快。
+
+四种 C++ 求解器配置均支持 `config.threads = 8;`，合法范围为整数 1 至 256。
+CMake 默认检测 OpenMP；可用 `cmake -S . -B build -DLBM_ENABLE_OPENMP=OFF` 后重新构建纯串行版，
+恢复时改成 `ON`。未编入 OpenMP 时只接受 1 线程，C++ 可调用
+`lbm::openmp_enabled()`（头文件 `lbm/parallel.hpp`）查询。
+
+```powershell
+.\bin\lbm_parallel_tests.exe
+.\bin\lbm_benchmark.exe mrt 32 1
+.\bin\lbm_benchmark.exe mrt 32 8
+```
+
+基准参数为 `模型 计时步数 [线程数]`，支持 `d2`、`mrt`、`les`、`dynamic`、`color`、`shan`。
+只打印吞吐量、进程峰值内存和场校验值，不写案例结果。实测与复现条件见 [ACCURACY.md 第 14 节](ACCURACY.md)。
 
 ## 运行
 

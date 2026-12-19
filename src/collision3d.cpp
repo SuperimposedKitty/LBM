@@ -165,6 +165,7 @@ D3Population guo_source3d(
     double fz) {
     const auto& lattice = lattice3d(model);
     D3Population source{};
+    if (fx==0 && fy==0 && fz==0) return source;
     for (int q = 0; q < lattice.q; ++q) {
         const double cx = static_cast<double>(lattice.cx[q]);
         const double cy = static_cast<double>(lattice.cy[q]);
@@ -217,6 +218,13 @@ void collide_population3d(
     }
     const HermiteModes non_equilibrium_modes =
         decompose_modes(lattice_model, non_equilibrium);
+    // 无体力时无需对全零源项做五组 Hermite 投影。
+    if (std::all_of(source.begin(),source.begin()+lattice.q,[](double v){return v==0;})) {
+        for (int q=0;q<lattice.q;++q)
+            population[q]=equilibrium_values[q]+relaxed_mode(non_equilibrium_modes,q,
+                momentum_relaxation,rates.bulk,shear_rate,rates.kinetic,false);
+        return;
+    }
     const HermiteModes source_modes = decompose_modes(lattice_model, source);
 
     for (int q = 0; q < lattice.q; ++q) {

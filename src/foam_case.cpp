@@ -1,8 +1,10 @@
 #include "lbm/foam_case.hpp"
 #include "channel.hpp"
+#include "parallel.hpp"
 #include "voxel_mesh.hpp"
 
 #include <algorithm>
+#include <utility>
 #include <cctype>
 #include <cmath>
 #include <fstream>
@@ -528,7 +530,10 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
               "pressureProbes", "inletBoundary", "twoPhaseModel", "surfaceTension",
               "lesModel","Cs","Cw","wallDamping","lateralBoundary","outletBoundary",
               "convectionSpeed","spongeCells","spongeStrength","referenceArea","forceStart",
-              "periodicChannel","wallModel","channelStart","wallSampleLayer"});
+              "periodicChannel","wallModel","channelStart","wallSampleLayer","threads"});
+    const int threads=integer(number(d,"threads",1),"threads",true);
+    detail::validate_threads(threads);
+    c.single.threads=c.single3d.threads=c.two.threads=c.two3d.threads=threads;
     const auto model = word(d, "model", "singlePhase"), lattice = word(d, "lattice", "D2Q9"),
                collision = word(d, "collision", "MRT");
     need(model == "singlePhase" || model == "twoPhase", "Unknown LBM model");
@@ -1142,7 +1147,9 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
     const std::size_t fluid=std::count_if(previous.cells.begin(),previous.cells.end(),
                                         [](const FoamCell& cell){return !cell.solid;});
     std::cout << "units=" << (previous.units.si?"SI":"lattice") << " cells=" << fluid
-              << " steps=" << c.steps << " deltaT=" << previous.units.time_step;
+              << " steps=" << c.steps << " deltaT=" << previous.units.time_step
+              << " threads=" << (single?(previous.two_dimensional?c.single.threads:c.single3d.threads)
+                                        :(previous.two_dimensional?c.two.threads:c.two3d.threads));
     if constexpr (single) {
         const double tau=previous.two_dimensional?c.single.tau:c.single3d.tau;
         std::cout << " tau=" << tau << " reference Re=" <<
@@ -1237,7 +1244,7 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
     for (int step = 1; step <= c.steps; ++step) {
         auto tick=std::chrono::steady_clock::now();
         if constexpr (std::is_same_v<SolverType,Solver3D>)
-            if (step==c.channel_start) channel_stats.begin(solver.grid());
+            if (step==c.channel_start) channel_stats.begin(std::as_const(solver).grid());
         if constexpr (std::is_same_v<SolverType, Solver> || std::is_same_v<SolverType, Solver3D>)
             solver.step_masked_flow(c.inlet_velocity*(c.inlet_ramp_steps>0?
                 0.5*(1-std::cos(3.14159265358979323846*std::min(1.0,step/c.inlet_ramp_steps))):1));
@@ -1245,7 +1252,7 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
             solver.step();
         if constexpr (single) {
             // 每步扫描宏观场，避免写盘间隔之间的超限被漏检；不复制全场。
-            const auto& grid=solver.grid();
+            const auto& grid=std::as_const(solver).grid();
             double speed2=0;
             for (std::size_t i=0; i<grid.rho.size(); ++i) if (!grid.solid[i]) {
                 double value=grid.ux[i]*grid.ux[i]+grid.uy[i]*grid.uy[i];

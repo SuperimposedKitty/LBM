@@ -1,4 +1,5 @@
 #include "lbm/two_phase_solver3d.hpp"
+#include "parallel.hpp"
 #include "two_phase_common.hpp"
 #include "color_gradient.hpp"
 
@@ -42,6 +43,7 @@ TwoPhaseSolver3D::TwoPhaseSolver3D(
         throw std::invalid_argument(
             "Two-phase 3D grid dimensions must all be greater than 4.");
     }
+    detail::validate_threads(config_.threads);
     detail::validate_phase_model(config_);
     detail::validate_collision_parameters3d(
         config_.collision_model, config_.tau_a, config_.mrt);
@@ -405,7 +407,7 @@ void TwoPhaseSolver3D::set_equilibrium_cell(
 
 void TwoPhaseSolver3D::compute_macroscopic(bool open) {
     const auto& lattice = lattice3d(config_.lattice_model);
-    for (int z = 0; z < nz_; ++z) {
+    detail::parallel_for(nz_,config_.threads,[&](int z) {
         for (int y = 0; y < ny_; ++y) {
             for (int x = 0; x < nx_; ++x) {
                 const std::size_t s = scalar_index(x, y, z);
@@ -444,11 +446,22 @@ void TwoPhaseSolver3D::compute_macroscopic(bool open) {
                 }
             }
         }
-    }
+    });
     compute_forces(false, open);
 }
 
 void TwoPhaseSolver3D::compute_shan_chen_forces(bool open) {
+    // 下一步的迁移缓冲区在此时空闲，用前 N 项缓存伪势，避免每条格链重复计算 exp。
+    auto* potential_a=fa_next_.data();
+    auto* potential_b=fb_next_.data();
+    detail::parallel_for(nz_,config_.threads,[&](int z) {
+        const auto begin=static_cast<std::size_t>(z)*nx_*ny_;
+        for (auto i=begin;i<begin+static_cast<std::size_t>(nx_)*ny_;++i) {
+            potential_a[i]=psi(rho_a_[i]);
+            potential_b[i]=psi(rho_b_[i]);
+        }
+    });
+    // 成对累加会写两个端点，按原格链次序串行执行。
     const auto& lattice = lattice3d(config_.lattice_model);
 
     for (int z = 0; z < nz_; ++z) {
@@ -475,10 +488,10 @@ void TwoPhaseSolver3D::compute_shan_chen_forces(bool open) {
                     }
                     const double a_to_b =
                         -config_.interaction_strength * lattice.w[q] *
-                        psi(rho_a_[s]) * psi(rho_b_[neighbor]);
+                        potential_a[s] * potential_b[neighbor];
                     const double b_to_a =
                         -config_.interaction_strength * lattice.w[q] *
-                        psi(rho_b_[s]) * psi(rho_a_[neighbor]);
+                        potential_b[s] * potential_a[neighbor];
                     const std::array<int, 3> direction{
                         lattice.cx[q], lattice.cy[q], lattice.cz[q]};
                     for (int axis = 0; axis < 3; ++axis) {
@@ -524,10 +537,10 @@ void TwoPhaseSolver3D::compute_shan_chen_forces(bool open) {
                         }
                         const double fa =
                             -config_.interaction_strength * lattice.w[q] *
-                            psi(rho_a_[s]) * psi(rho_b_[ghost]);
+                            potential_a[s] * potential_b[ghost];
                         const double fb =
                             -config_.interaction_strength * lattice.w[q] *
-                            psi(rho_b_[s]) * psi(rho_a_[ghost]);
+                            potential_b[s] * potential_a[ghost];
                         force_a_[0][s] += fa * lattice.cx[q];
                         force_a_[1][s] += fa * lattice.cy[q];
                         force_a_[2][s] += fa * lattice.cz[q];
@@ -544,7 +557,7 @@ void TwoPhaseSolver3D::compute_shan_chen_forces(bool open) {
         config_.wall_adhesion_strength *
         std::cos(config_.contact_angle_degrees * pi / 180.0);
 
-    for (int z = 0; z < nz_; ++z) {
+    detail::parallel_for(nz_,config_.threads,[&](int z) {
         for (int y = 0; y < ny_; ++y) {
             for (int x = 0; x < nx_; ++x) {
                 const std::size_t s = scalar_index(x, y, z);
@@ -564,8 +577,8 @@ void TwoPhaseSolver3D::compute_shan_chen_forces(bool open) {
                     wall_normal[1] += lattice.w[q] * lattice.cy[q];
                     wall_normal[2] += lattice.w[q] * lattice.cz[q];
                 }
-                const double psi_a = psi(rho_a_[s]);
-                const double psi_b = psi(rho_b_[s]);
+                const double psi_a = potential_a[s];
+                const double psi_b = potential_b[s];
                 const double total_rho = std::max(rho_[s], min_density);
                 for (int axis = 0; axis < 3; ++axis) {
                     force_a_[axis][s] +=
@@ -592,7 +605,7 @@ void TwoPhaseSolver3D::compute_shan_chen_forces(bool open) {
                 }
             }
         }
-    }
+    });
 }
 
 void TwoPhaseSolver3D::compute_forces(bool initializing, bool open) {
@@ -605,7 +618,7 @@ void TwoPhaseSolver3D::compute_forces(bool initializing, bool open) {
     if (config_.phase_model == TwoPhaseModel::ShanChen) compute_shan_chen_forces(open);
     const std::array<double, 3> body_force{
         config_.body_force_x, config_.body_force_y, config_.body_force_z};
-    for (int z = 0; z < nz_; ++z) {
+    detail::parallel_for(nz_,config_.threads,[&](int z) {
         for (int y = 0; y < ny_; ++y) {
             for (int x = 0; x < nx_; ++x) {
                 const std::size_t s = scalar_index(x, y, z);
@@ -638,15 +651,16 @@ void TwoPhaseSolver3D::compute_forces(bool initializing, bool open) {
                 }
             }
         }
-    }
+    });
 }
 
 void TwoPhaseSolver3D::collide(bool open) {
     const detail::ColorGrid colors{nx_, ny_, nz_, rho_a_, rho_b_, solid_, geometry_cells_,
                                    open, config_.contact_angle_degrees * pi / 180.0};
     const auto& lattice = lattice3d(config_.lattice_model);
-    limited_cells_ = 0;
-    for (int z = 0; z < nz_; ++z) {
+    limited_by_plane_.resize(nz_);
+    detail::parallel_for(nz_,config_.threads,[&](int z) {
+        std::size_t limited=0;
         for (int y = 0; y < ny_; ++y) {
             for (int x = 0; x < nx_; ++x) {
                 const std::size_t s = scalar_index(x, y, z);
@@ -658,7 +672,7 @@ void TwoPhaseSolver3D::collide(bool open) {
                 if (config_.phase_model == TwoPhaseModel::ColorGradient) {
                     const auto base = dist_index(x, y, z, 0);
                     const auto gradient = colors.gradient(lattice, x, y, z);
-                    limited_cells_ += detail::collide_color(config_, lattice, cell, gradient,
+                    limited += detail::collide_color(config_, lattice, cell, gradient,
                         fa_.data() + base, fb_.data() + base);
                     continue;
                 }
@@ -706,7 +720,7 @@ void TwoPhaseSolver3D::collide(bool open) {
                     config_.mrt,
                     source_b,
                     1.0 / config_.tau_b);
-                limited_cells_ += detail::limit_populations(
+                limited += detail::limit_populations(
                     q_, population_a, population_b, rho_a_[s]);
                 for (int q = 0; q < q_; ++q) {
                     fa_[dist_index(x, y, z, q)] = population_a[q];
@@ -714,7 +728,10 @@ void TwoPhaseSolver3D::collide(bool open) {
                 }
             }
         }
-    }
+        limited_by_plane_[z]=limited;
+    });
+    limited_cells_=0;
+    for (auto count:limited_by_plane_) limited_cells_+=count;
 }
 
 void TwoPhaseSolver3D::recolor() {
@@ -722,7 +739,8 @@ void TwoPhaseSolver3D::recolor() {
         return;
     }
     const auto& lattice = lattice3d(config_.lattice_model);
-    std::vector<double> phase(rho_.size(), 0.0);
+    // 伪势已用完；迁移前复用同一缓冲区暂存相场。
+    auto* phase=fa_next_.data();
     for (std::size_t s = 0; s < rho_.size(); ++s) {
         if (!solid_[s]) {
             phase[s] =
@@ -730,7 +748,7 @@ void TwoPhaseSolver3D::recolor() {
         }
     }
 
-    for (int z = 0; z < nz_; ++z) {
+    detail::parallel_for(nz_,config_.threads,[&](int z) {
         for (int y = 0; y < ny_; ++y) {
             for (int x = 0; x < nx_; ++x) {
                 const std::size_t s = scalar_index(x, y, z);
@@ -761,14 +779,13 @@ void TwoPhaseSolver3D::recolor() {
                     rho_a_[s], rho_b_[s], gradient, config_.recoloring_strength);
             }
         }
-    }
+    });
 }
 
 void TwoPhaseSolver3D::stream() {
     const auto& lattice = lattice3d(config_.lattice_model);
-    std::fill(fa_next_.begin(), fa_next_.end(), 0.0);
-    std::fill(fb_next_.begin(), fb_next_.end(), 0.0);
-    for (int z = 0; z < nz_; ++z) {
+    // 每个流体分布恰由上游格点或本格点反弹覆盖；固体分布不参与求矩。
+    detail::parallel_for(nz_,config_.threads,[&](int z) {
         for (int y = 0; y < ny_; ++y) {
             for (int x = 0; x < nx_; ++x) {
                 if (solid_[scalar_index(x, y, z)]) {
@@ -782,17 +799,17 @@ void TwoPhaseSolver3D::stream() {
                         solid_[scalar_index(dx, dy, dz)]) {
                         const std::size_t target =
                             dist_index(x, y, z, lattice.opposite[q]);
-                        fa_next_[target] += fa_[dist_index(x, y, z, q)];
-                        fb_next_[target] += fb_[dist_index(x, y, z, q)];
+                        fa_next_[target] = fa_[dist_index(x, y, z, q)];
+                        fb_next_[target] = fb_[dist_index(x, y, z, q)];
                     } else {
                         const std::size_t target = dist_index(dx, dy, dz, q);
-                        fa_next_[target] += fa_[dist_index(x, y, z, q)];
-                        fb_next_[target] += fb_[dist_index(x, y, z, q)];
+                        fa_next_[target] = fa_[dist_index(x, y, z, q)];
+                        fb_next_[target] = fb_[dist_index(x, y, z, q)];
                     }
                 }
             }
         }
-    }
+    });
     fa_.swap(fa_next_);
     fb_.swap(fb_next_);
 }

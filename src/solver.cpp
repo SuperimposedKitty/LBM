@@ -2,6 +2,7 @@
 
 #include "lbm/lattice.hpp"
 #include "les.hpp"
+#include "parallel.hpp"
 #include "outer_boundary.hpp"
 
 #include <algorithm>
@@ -23,6 +24,7 @@ Solver::Solver(int nx, int ny, SolverConfig config)
     detail::validate_collision_parameters(
         config_.collision_model, config_.tau, config_.mrt);
     detail::validate_flow_options(config_.flow, true);
+    detail::validate_threads(config_.threads);
     detail::validate_layer(config_.flow,nx);
 
     for (int y = 0; y < grid_.ny; ++y) {
@@ -37,6 +39,8 @@ Solver::Solver(int nx, int ny, SolverConfig config)
 }
 
 Grid& Solver::grid() {
+    // 外部可能长期持有可写引用；此后每步都重新由分布函数求宏观量。
+    mutable_grid_exposed_=true;
     return grid_;
 }
 
@@ -45,6 +49,7 @@ const Grid& Solver::grid() const {
 }
 
 void Solver::initialize_shear_wave(double amplitude, int mode) {
+    macro_valid_=false;
     if (mode <= 0) {
         throw std::invalid_argument("mode must be positive.");
     }
@@ -70,6 +75,7 @@ void Solver::initialize_shear_wave(double amplitude, int mode) {
 }
 
 void Solver::initialize_lid_driven_cavity(double lid_velocity) {
+    macro_valid_=false;
     periodic_step_=false;
     masked_flow_initialized_ = false;
     geometry_cells_.clear();
@@ -106,6 +112,7 @@ void Solver::initialize_masked_flow(const GeometryMask& mask, double inlet_veloc
     }
 
     geometry_cells_ = mask.cells();
+    macro_valid_=false;
     periodic_step_=false;
     origin_={}; spacing_={1,1,1}; units_={}; boundary_diagnostics_={};
     wall_nodes_.assign(grid_.rho.size(), {});
@@ -145,19 +152,23 @@ void Solver::initialize_masked_flow(const GeometryMask& mask, double inlet_veloc
 }
 
 void Solver::step() {
-    // 周期单相更新：宏观量求矩 -> 可配置碰撞 -> 迁移。
-    compute_macroscopic();
+    if (!macro_valid_ || mutable_grid_exposed_ || !periodic_step_) compute_macroscopic();
+    macro_valid_=false;
     collide();
-    stream_periodic();
     compute_macroscopic();
+    macro_valid_=true;
 }
 
 void Solver::step_lid_driven_cavity(double lid_velocity) {
     // 方腔案例跳过固体壁面内的碰撞，并在迁移阶段执行反弹边界。
-    compute_macroscopic_fluid_only(lid_velocity);
+    if (!macro_valid_ || mutable_grid_exposed_ || periodic_step_ || lid_velocity!=previous_lid_)
+        compute_macroscopic_fluid_only(lid_velocity);
+    macro_valid_=false;
     collide_fluid_only();
     stream_lid_driven_cavity(lid_velocity);
     compute_macroscopic_fluid_only(lid_velocity);
+    previous_lid_=lid_velocity;
+    macro_valid_=true;
 }
 
 void Solver::step_masked_flow(double inlet_velocity) {
@@ -168,11 +179,15 @@ void Solver::step_masked_flow(double inlet_velocity) {
         throw std::invalid_argument("inlet_velocity must be finite.");
     }
 
-    compute_macroscopic_masked();
+    if (!macro_valid_ || mutable_grid_exposed_ || periodic_step_ || previous_lid_!=0)
+        compute_macroscopic_masked();
+    macro_valid_=false;
     collide_fluid_only();
     stream_masked_flow(inlet_velocity);
     apply_masked_boundaries(inlet_velocity);
     compute_macroscopic_masked();
+    previous_lid_=0;
+    macro_valid_=true;
 }
 
 void Solver::run(int steps) {
@@ -285,29 +300,30 @@ void Solver::set_equilibrium_cell(int x, int y, double rho, double ux, double uy
 
 void Solver::collide() {
     periodic_step_=true;
-    detail::eddy_viscosity(nu_t_,grid_,config_.flow,wall_nodes_,config_.tau,true);
-    for (int y = 0; y < grid_.ny; ++y) {
+    detail::eddy_viscosity(nu_t_,grid_,config_.flow,wall_nodes_,config_.tau,true,config_.threads,les_workspace_);
+    detail::parallel_for(grid_.ny,config_.threads,[&](int y) {
         for (int x = 0; x < grid_.nx; ++x) {
-            collide_cell(x, y);
+            collide_cell(x,y,true);
         }
-    }
+    });
+    grid_.f.swap(grid_.f_next);
 }
 
 void Solver::collide_fluid_only() {
     periodic_step_=false;
-    detail::eddy_viscosity(nu_t_,grid_,config_.flow,wall_nodes_,config_.tau,false);
-    for (int y = 0; y < grid_.ny; ++y) {
+    detail::eddy_viscosity(nu_t_,grid_,config_.flow,wall_nodes_,config_.tau,false,config_.threads,les_workspace_);
+    detail::parallel_for(grid_.ny,config_.threads,[&](int y) {
         for (int x = 0; x < grid_.nx; ++x) {
             const int s = grid_.scalar_index(x, y);
             if (grid_.solid[s]) {
                 continue;
             }
-            collide_cell(x, y);
+            collide_cell(x,y,false);
         }
-    }
+    });
 }
 
-void Solver::collide_cell(int x, int y) {
+void Solver::collide_cell(int x, int y, bool periodic) {
     const int s = grid_.scalar_index(x, y);
     detail::D2Q9Population population{};
     for (int q = 0; q < D2Q9::q; ++q) {
@@ -323,33 +339,21 @@ void Solver::collide_cell(int x, int y) {
         config_.tau+(nu_t_.empty()?0:3*nu_t_[s]),
         config_.collision_model,
         config_.mrt, source);
-    for (int q = 0; q < D2Q9::q; ++q) {
-        grid_.f[grid_.dist_index(x, y, q)] = population[q];
-    }
-}
-
-void Solver::stream_periodic() {
-    std::fill(grid_.f_next.begin(), grid_.f_next.end(), 0.0);
-
-    // 迁移步骤把碰撞后的分布函数沿各自格子速度送到邻居单元。
-    for (int y = 0; y < grid_.ny; ++y) {
-        for (int x = 0; x < grid_.nx; ++x) {
-            for (int q = 0; q < D2Q9::q; ++q) {
-                const int dst_x = grid_.wrap_x(x + D2Q9::cx[q]);
-                const int dst_y = grid_.wrap_y(y + D2Q9::cy[q]);
-                grid_.f_next[grid_.dist_index(dst_x, dst_y, q)] =
-                    grid_.f[grid_.dist_index(x, y, q)];
-            }
+    if (periodic) {
+        // 周期迁移为一一映射，直接写入下一时间层，不必清零或回写碰撞态。
+        for (int q=0;q<D2Q9::q;++q) {
+            const int dx=grid_.wrap_x(x+D2Q9::cx[q]), dy=grid_.wrap_y(y+D2Q9::cy[q]);
+            grid_.f_next[grid_.dist_index(dx,dy,q)]=population[q];
         }
+    } else {
+        std::copy(population.begin(),population.end(),grid_.f.begin()+s*D2Q9::q);
     }
-
-    grid_.f.swap(grid_.f_next);
 }
 
 void Solver::stream_lid_driven_cavity(double lid_velocity) {
     std::fill(grid_.f_next.begin(), grid_.f_next.end(), 0.0);
 
-    for (int y = 0; y < grid_.ny; ++y) {
+    detail::parallel_for(grid_.ny,config_.threads,[&](int y) {
         for (int x = 0; x < grid_.nx; ++x) {
             const int s = grid_.scalar_index(x, y);
             if (grid_.solid[s]) {
@@ -379,15 +383,19 @@ void Solver::stream_lid_driven_cavity(double lid_velocity) {
                     grid_.f[grid_.dist_index(x, y, q)];
             }
         }
-    }
+    });
 
     grid_.f.swap(grid_.f_next);
 }
 
 void Solver::stream_masked_flow(double inlet_velocity) {
     std::fill(grid_.f_next.begin(), grid_.f_next.end(), 0.0);
-    boundary_diagnostics_ = {};
-    for (int y = 0; y < grid_.ny; ++y) {
+    // 普通迁移和反弹的每个 (目标格点,方向) 都只有一个来源。
+    // 混合滑移/远场角点保留串行累加，避免不规则侧面发生写入冲突。
+    const int threads=config_.flow.lateral==LateralBoundary::NoSlip?config_.threads:1;
+    row_forces_.resize(grid_.ny);
+    detail::parallel_for(grid_.ny,threads,[&](int y) {
+        BoundaryDiagnostics local{};
         for (int x = 0; x < grid_.nx; ++x) {
             const int s = grid_.scalar_index(x, y);
             if (grid_.solid[s]) {
@@ -408,7 +416,7 @@ void Solver::stream_masked_flow(double inlet_velocity) {
                         !grid_.solid[grid_.scalar_index(dst_x,y)]) {
                         detail::scatter_side(detail::flow_lattice2d(),config_.flow,q,true,false,
                             outgoing,inlet_velocity,grid_.f_next.data()+grid_.dist_index(dst_x,y,0),
-                            boundary_diagnostics_);
+                            local);
                         continue;
                     }
                     double fraction = 0.5, behind = outgoing, correction = 0;
@@ -429,7 +437,7 @@ void Solver::stream_masked_flow(double inlet_velocity) {
                         if (bx>=0 && bx<grid_.nx && by>=0 && by<grid_.ny &&
                             !grid_.solid[grid_.scalar_index(bx,by)])
                             behind = grid_.f[grid_.dist_index(bx,by,q)];
-                        else { fraction = 0.5; ++boundary_diagnostics_.interpolation_fallbacks; }
+                        else { fraction = 0.5; ++local.interpolation_fallbacks; }
                     }
                     const double incoming = detail::reflected_population(outgoing,
                         grid_.f[grid_.dist_index(x,y,opposite)], behind, fraction, correction);
@@ -438,11 +446,11 @@ void Solver::stream_masked_flow(double inlet_velocity) {
                         ((dst_x<0 && geometry_cells_[s]==GeometryCell::Inlet) ||
                          (dst_x>=grid_.nx && geometry_cells_[s]==GeometryCell::Outlet));
                     if (!open_face) {
-                        boundary_diagnostics_.wall_mass_exchange += incoming-outgoing;
+                        local.wall_mass_exchange += incoming-outgoing;
                         for (int d = 0; d < 2; ++d) {
                             const double force = (outgoing+incoming)*(d==0?D2Q9::cx[q]:D2Q9::cy[q]);
-                            boundary_diagnostics_.wall_force[d] += force;
-                            if (wall && wall->obstacle) boundary_diagnostics_.obstacle_force[d] += force;
+                            local.wall_force[d] += force;
+                            if (wall && wall->obstacle) local.obstacle_force[d] += force;
                         }
                     }
                     continue;
@@ -451,7 +459,10 @@ void Solver::stream_masked_flow(double inlet_velocity) {
                     grid_.f[grid_.dist_index(x, y, q)];
             }
         }
-    }
+        row_forces_[y]=local;
+    });
+    boundary_diagnostics_={};
+    for (const auto& part:row_forces_) detail::merge_boundary(boundary_diagnostics_,part);
 
     grid_.f.swap(grid_.f_next);
 }
@@ -517,38 +528,18 @@ void Solver::apply_masked_boundaries(double inlet_velocity) {
 }
 
 void Solver::compute_macroscopic() {
-    for (int y = 0; y < grid_.ny; ++y) {
-        for (int x = 0; x < grid_.nx; ++x) {
-            const int s = grid_.scalar_index(x, y);
-            double rho = 0.0;
-            double momentum_x = 0.0;
-            double momentum_y = 0.0;
-
-            // 密度和动量分别是分布函数的零阶矩和一阶矩。
-            for (int q = 0; q < D2Q9::q; ++q) {
-                const double fq = grid_.f[grid_.dist_index(x, y, q)];
-                rho += fq;
-                momentum_x += static_cast<double>(D2Q9::cx[q]) * fq;
-                momentum_y += static_cast<double>(D2Q9::cy[q]) * fq;
-            }
-
-            if (rho <= 0.0 || !std::isfinite(rho)) {
-                throw std::runtime_error("Non-physical density encountered.");
-            }
-
-            grid_.rho[s] = rho;
-            const auto force = detail::total_force(config_.flow,rho);
-            grid_.ux[s] = (momentum_x+0.5*force[0]) / rho;
-            grid_.uy[s] = (momentum_y+0.5*force[1]) / rho;
-        }
-    }
+    compute_moments(false,0.0);
 }
 
 void Solver::compute_macroscopic_fluid_only(double lid_velocity) {
-    for (int y = 0; y < grid_.ny; ++y) {
+    compute_moments(true,lid_velocity);
+}
+
+void Solver::compute_moments(bool fluid_only,double lid_velocity) {
+    detail::parallel_for(grid_.ny,config_.threads,[&](int y) {
         for (int x = 0; x < grid_.nx; ++x) {
             const int s = grid_.scalar_index(x, y);
-            if (grid_.solid[s]) {
+            if (fluid_only && grid_.solid[s]) {
                 grid_.rho[s] = config_.initial_rho;
                 grid_.ux[s] = y == grid_.ny - 1 ? lid_velocity : 0.0;
                 grid_.uy[s] = 0.0;
@@ -575,38 +566,11 @@ void Solver::compute_macroscopic_fluid_only(double lid_velocity) {
             grid_.ux[s] = (momentum_x+0.5*force[0]) / rho;
             grid_.uy[s] = (momentum_y+0.5*force[1]) / rho;
         }
-    }
+    });
 }
 
 void Solver::compute_macroscopic_masked() {
-    for (int y = 0; y < grid_.ny; ++y) {
-        for (int x = 0; x < grid_.nx; ++x) {
-            const int s = grid_.scalar_index(x, y);
-            if (grid_.solid[s]) {
-                grid_.rho[s] = config_.initial_rho;
-                grid_.ux[s] = 0.0;
-                grid_.uy[s] = 0.0;
-                continue;
-            }
-
-            double rho = 0.0;
-            double momentum_x = 0.0;
-            double momentum_y = 0.0;
-            for (int q = 0; q < D2Q9::q; ++q) {
-                const double fq = grid_.f[grid_.dist_index(x, y, q)];
-                rho += fq;
-                momentum_x += static_cast<double>(D2Q9::cx[q]) * fq;
-                momentum_y += static_cast<double>(D2Q9::cy[q]) * fq;
-            }
-            if (rho <= 0.0 || !std::isfinite(rho)) {
-                throw std::runtime_error("Non-physical density encountered in masked flow.");
-            }
-            grid_.rho[s] = rho;
-            const auto force = detail::total_force(config_.flow,rho);
-            grid_.ux[s] = (momentum_x+0.5*force[0]) / rho;
-            grid_.uy[s] = (momentum_y+0.5*force[1]) / rho;
-        }
-    }
+    compute_moments(true,0.0);
 }
 
 FoamSnapshot Solver::openfoam_snapshot() const {
@@ -618,7 +582,9 @@ FoamSnapshot Solver::openfoam_snapshot() const {
     snapshot.two_phase = false;
     snapshot.origin=origin_; snapshot.spacing=spacing_; snapshot.units=units_;
     snapshot.periodic={periodic_step_ || config_.flow.periodic_x,periodic_step_,false};
-    detail::eddy_viscosity(snapshot.nu_t,grid_,config_.flow,wall_nodes_,config_.tau,periodic_step_);
+    detail::LesWorkspace workspace;
+    detail::eddy_viscosity(snapshot.nu_t,grid_,config_.flow,wall_nodes_,config_.tau,periodic_step_,
+                           config_.threads,workspace);
     snapshot.cells.resize(grid_.rho.size());
     for (std::size_t i = 0; i < snapshot.cells.size(); ++i) {
         auto& cell = snapshot.cells[i];
@@ -639,6 +605,7 @@ FoamSnapshot Solver::openfoam_snapshot() const {
 }
 
 void Solver::initialize_fields(const FoamSnapshot& input) {
+    macro_valid_=false;
     validate_initial_snapshot(input);
     if (input.nx != grid_.nx || input.ny != grid_.ny || input.nz != 1 ||
         input.two_phase != false || input.two_dimensional != true ||

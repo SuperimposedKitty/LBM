@@ -19,6 +19,7 @@ struct Solver3DConfig {
     CollisionModel collision_model = CollisionModel::MRT;
     MrtRelaxationRates3D mrt{};
     SinglePhaseOptions flow{};
+    int threads = 1;
 };
 
 struct Diagnostics3D {
@@ -58,6 +59,10 @@ private:
     bool masked_flow_initialized_ = false;
     std::vector<WallNode> wall_nodes_;
     std::vector<double> nu_t_;
+    detail::LesWorkspace les_workspace_;
+    bool macro_valid_=false, mutable_grid_exposed_=false;
+    double previous_lid_=0;
+    std::vector<BoundaryDiagnostics> plane_forces_;
     bool periodic_step_ = false;
     std::vector<WallLink> wall_links_;
     BoundaryDiagnostics boundary_diagnostics_{};
@@ -66,7 +71,6 @@ private:
 
     void set_equilibrium_cell(int x, int y, int z, double rho, double ux, double uy, double uz);
     void collide(bool fluid_only);
-    void stream_periodic();
     void stream_lid_driven_cavity(double lid_velocity);
     void stream_masked_flow(double inlet_velocity);
     void apply_masked_boundaries(double inlet_velocity);

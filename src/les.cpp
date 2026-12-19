@@ -1,4 +1,5 @@
 #include "les.hpp"
+#include "parallel.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -72,7 +73,7 @@ double contract(const Tensor& a,const Tensor& b) {
 }
 
 // 3^d 盒式测试滤波；固体和域外不参与平均，剩余权重重新归一化。
-double dynamic_coefficient(const Stencil& grid,int id,const std::vector<Tensor>& strain) {
+double dynamic_coefficient(const Stencil& grid,int id,const LesWorkspace& workspace) {
     const int d=grid.dim(), depth=d==3?1:0;
     Tensor uu{},s{},product{};
     Vector u{};
@@ -87,8 +88,8 @@ double dynamic_coefficient(const Stencil& grid,int id,const std::vector<Tensor>&
                 const int r=grid.neighbor(y,0,dx);
                 if (r<0 || grid.solid[r]) continue;
                 ++count;
-                const auto& sr=strain[r];
-                const double norm=std::sqrt(2*contract(sr,sr));
+                const auto& sr=workspace.strain[r];
+                const double norm=workspace.magnitude[r];
                 for (int i=0;i<d;++i) {
                     const double vi=(*grid.u[i])[r];
                     u[i]+=vi;
@@ -138,25 +139,40 @@ std::vector<double> wall_distance(const Stencil& grid) {
     return distance;
 }
 
-void evaluate(std::vector<double>& nu,const Stencil& grid,double tau) {
+void evaluate(std::vector<double>& nu,const Stencil& grid,double tau,int threads,LesWorkspace& workspace) {
     const auto& o=grid.flow;
     if (o.les==LesModel::None) { nu.clear(); return; }
-    nu.assign(grid.solid.size(),0);
+    nu.resize(grid.solid.size());
     const int n=static_cast<int>(nu.size()),d=grid.dim();
     const bool dynamic=o.les==LesModel::DynamicSmagorinsky;
-    std::vector<Tensor> strain;
+    auto& strain=workspace.strain;
+    const int rows=n/grid.n[0];
     if (dynamic) {
+        // 每个应变张量和模长可被相邻的多个测试滤波窗口复用。
         strain.resize(n);
-        for (int i=0;i<n;++i) if (!grid.solid[i]) strain[i]=symmetric(grid.gradient(i),d,false);
+        workspace.magnitude.resize(n);
+        parallel_for(rows,threads,[&](int row) {
+            for (int i=row*grid.n[0];i<(row+1)*grid.n[0];++i) {
+                if (grid.solid[i]) continue;
+                strain[i]=symmetric(grid.gradient(i),d,false);
+                workspace.magnitude[i]=std::sqrt(2*contract(strain[i],strain[i]));
+            }
+        });
     }
-    std::vector<double> distance;
-    if (o.wall_damping) distance=wall_distance(grid);
-    for (int id=0;id<n;++id) {
-        if (grid.solid[id]) continue;
+    // grid() 可暴露可写掩膜，按内容和周期方向判定缓存是否仍然有效。
+    if (o.wall_damping && (workspace.wrap!=grid.wrap || workspace.solid!=grid.solid)) {
+        workspace.distance=wall_distance(grid);
+        workspace.wrap=grid.wrap;
+        workspace.solid=grid.solid;
+    }
+    const auto& distance=workspace.distance;
+    parallel_for(rows,threads,[&](int row) {
+      for (int id=row*grid.n[0];id<(row+1)*grid.n[0];++id) {
+        if (grid.solid[id]) { nu[id]=0; continue; }
         const auto g=dynamic?Tensor{}:grid.gradient(id);
-        const auto s=dynamic?strain[id]:symmetric(g,d,false);
-        const double ss=contract(s,s);
-        const double magnitude=std::sqrt(2*ss);
+        const auto s=dynamic?Tensor{}:symmetric(g,d,false);
+        const double ss=dynamic?0:contract(s,s);
+        const double magnitude=dynamic?workspace.magnitude[id]:std::sqrt(2*ss);
         if (o.les==LesModel::WALE) {
             // WALE 使用 G*G 的对称无迹部分，不是 G 与其转置的乘积。
             Tensor square{};
@@ -167,7 +183,7 @@ void evaluate(std::vector<double>& nu,const Stencil& grid,double tau) {
             const double denom=ss*ss*std::sqrt(ss)+dd*std::sqrt(std::sqrt(dd));
             nu[id]=denom>0?o.wale*o.wale*dd*std::sqrt(dd)/denom:0;
         } else {
-            const double coefficient=dynamic?dynamic_coefficient(grid,id,strain):o.smagorinsky*o.smagorinsky;
+            const double coefficient=dynamic?dynamic_coefficient(grid,id,workspace):o.smagorinsky*o.smagorinsky;
             nu[id]=coefficient*magnitude;
         }
         if (o.wall_damping && std::isfinite(distance[id])) {
@@ -177,18 +193,19 @@ void evaluate(std::vector<double>& nu,const Stencil& grid,double tau) {
             nu[id]*=damping*damping;
         }
         if (!std::isfinite(nu[id])) throw std::runtime_error("Non-finite LES viscosity");
-    }
+      }
+    });
 }
 } // namespace
 
 void eddy_viscosity(std::vector<double>& nu,const Grid& g,const SinglePhaseOptions& o,
-                    const std::vector<WallNode>& walls,double tau,bool periodic) {
+                    const std::vector<WallNode>& walls,double tau,bool periodic,int threads,LesWorkspace& workspace) {
     evaluate(nu,{{g.nx,g.ny,1},{periodic||o.periodic_x,periodic,false},g.solid,
-                 {&g.ux,&g.uy,nullptr},o,walls},tau);
+                 {&g.ux,&g.uy,nullptr},o,walls},tau,threads,workspace);
 }
 void eddy_viscosity(std::vector<double>& nu,const Grid3D& g,const SinglePhaseOptions& o,
-                    const std::vector<WallNode>& walls,double tau,bool periodic) {
+                    const std::vector<WallNode>& walls,double tau,bool periodic,int threads,LesWorkspace& workspace) {
     evaluate(nu,{{g.nx,g.ny,g.nz},{periodic||o.periodic_x,periodic,periodic||o.periodic_z},g.solid,
-                 {&g.ux,&g.uy,&g.uz},o,walls},tau);
+                 {&g.ux,&g.uy,&g.uz},o,walls},tau,threads,workspace);
 }
 } // namespace lbm::detail

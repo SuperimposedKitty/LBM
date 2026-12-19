@@ -91,6 +91,7 @@ D2Q9Population moments_to_population(const D2Q9Population& m) {
 
 D2Q9Population guo_source(double ux, double uy, double fx, double fy) {
     D2Q9Population source{};
+    if (fx==0 && fy==0) return source;
     for (int q = 0; q < D2Q9::q; ++q) {
         const double cx = static_cast<double>(D2Q9::cx[q]);
         const double cy = static_cast<double>(D2Q9::cy[q]);

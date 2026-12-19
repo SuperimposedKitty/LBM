@@ -48,6 +48,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(lbm
+    src/parallel.cpp
     src/foam_case.cpp
     src/triangle_surface.cpp
     src/voxel_mesh.cpp
@@ -70,6 +71,17 @@ target_include_directories(lbm
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+
+option(LBM_ENABLE_OPENMP "Enable CPU parallel kernels when OpenMP is available" ON)
+if(LBM_ENABLE_OPENMP)
+    find_package(OpenMP QUIET COMPONENTS CXX)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(lbm PRIVATE OpenMP::OpenMP_CXX)
+        target_compile_definitions(lbm PRIVATE LBM_OPENMP)
+    else()
+        message(STATUS "OpenMP not found: building serial LBM")
+    endif()
+endif()
 
 target_compile_definitions(lbm
     PUBLIC
@@ -170,6 +182,12 @@ target_link_libraries(lbm_d3_droplet PRIVATE lbm)
 configure_lbm_target(lbm_d3_droplet)
 
 include(CTest)
+add_executable(lbm_benchmark examples/benchmark.cpp)
+target_link_libraries(lbm_benchmark PRIVATE lbm)
+if(WIN32)
+    target_link_libraries(lbm_benchmark PRIVATE psapi)
+endif()
+configure_lbm_target(lbm_benchmark)
 add_executable(lbm_cylinder_validation examples/cylinder_validation.cpp)
 target_link_libraries(lbm_cylinder_validation PRIVATE lbm)
 configure_lbm_target(lbm_cylinder_validation)
@@ -183,6 +201,11 @@ foreach(tool lbm_blockMesh lbm_setFields lbm_solver lbm_refineCase lbm_surfaceCh
     configure_lbm_target(${tool})
 endforeach()
 if(BUILD_TESTING)
+    add_executable(lbm_parallel_tests tests/parallel.cpp)
+    target_link_libraries(lbm_parallel_tests PRIVATE lbm)
+    configure_lbm_target(lbm_parallel_tests)
+    add_test(NAME lbm_parallel COMMAND $<TARGET_FILE:lbm_parallel_tests>)
+
     add_executable(lbm_channel_tests tests/channel.cpp)
     target_link_libraries(lbm_channel_tests PRIVATE lbm)
     target_include_directories(lbm_channel_tests PRIVATE src)

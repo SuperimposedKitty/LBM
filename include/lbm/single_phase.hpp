@@ -6,7 +6,9 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 namespace lbm {
 
@@ -58,6 +60,14 @@ struct WallNode {
 };
 
 namespace detail {
+struct LesWorkspace {
+    std::vector<std::array<std::array<double,3>,3>> strain;
+    std::vector<double> magnitude;
+    std::vector<double> distance;
+    std::vector<std::uint8_t> solid;
+    std::array<bool,3> wrap{};
+};
+
 inline void validate_flow_options(const SinglePhaseOptions& o, bool two_d) {
     if (o.wall_sample_layer<1 || (o.wall_model==WallModel::None && o.wall_sample_layer!=1))
         throw std::invalid_argument("Invalid wall sample layer");
