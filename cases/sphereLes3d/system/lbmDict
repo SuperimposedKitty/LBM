@@ -1,0 +1,24 @@
+FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object lbmDict;
+}
+model singlePhase;
+lattice D3Q27;
+collision Cumulant;
+tau 0.514;
+lesModel WALE;
+Cw 0.5;
+openBoundary velocityPressure;
+wallBoundary interpolated;
+lateralBoundary farField;
+outletBoundary characteristic;
+spongeCells 6;
+spongeStrength 0.04;
+inletRampTime 300;
+maxMach 0.19;
+referenceLength 8;
+referenceArea 50.26548245743669;
+forceStart 720;

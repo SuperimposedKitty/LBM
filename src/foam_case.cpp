@@ -524,12 +524,19 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
               "contactAngle", "wallAdhesion", "recoloring", "bodyForce", "poreDiameter",
               "darcyDrag", "forchheimerDrag", "acceleration", "openBoundary", "wallBoundary",
               "inletProfile", "maxMach", "densityWarning", "referenceLength", "inletRampTime", "convergence",
-              "pressureProbes", "inletBoundary", "twoPhaseModel", "surfaceTension"});
+              "pressureProbes", "inletBoundary", "twoPhaseModel", "surfaceTension",
+              "lesModel","Cs","Cw","wallDamping","lateralBoundary","outletBoundary",
+              "convectionSpeed","spongeCells","spongeStrength","referenceArea","forceStart"});
     const auto model = word(d, "model", "singlePhase"), lattice = word(d, "lattice", "D2Q9"),
                collision = word(d, "collision", "MRT");
     need(model == "singlePhase" || model == "twoPhase", "Unknown LBM model");
     need(lattice == "D2Q9" || lattice == "D3Q19" || lattice == "D3Q27", "Unknown lattice");
-    need(collision == "MRT" || collision == "BGK", "Unknown collision model");
+    const std::map<std::string,CollisionModel> collisions{
+        {"MRT",CollisionModel::MRT},{"BGK",CollisionModel::BGK},
+        {"Regularized",CollisionModel::Regularized},{"CentralMoment",CollisionModel::CentralMoment},
+        {"Cumulant",CollisionModel::Cumulant}};
+    need(collisions.count(collision)!=0, "Unknown collision model");
+    need(collision!="Cumulant" || lattice=="D3Q27","Cumulant requires D3Q27");
     c.initial.two_phase = model == "twoPhase";
     c.initial.two_dimensional = lattice == "D2Q9";
     const auto phase_model = word(d, "twoPhaseModel", "shanChen");
@@ -549,8 +556,14 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
         need(probes.i==probes.t.size(),"Extra pressureProbes tokens");
         need(!c.initial.two_phase || c.pressure_probes.empty(),"pressureProbes currently require singlePhase");
     }
-    c.single.collision_model = c.single3d.collision_model = c.two.collision_model =
-        c.two3d.collision_model = collision == "MRT" ? CollisionModel::MRT : CollisionModel::BGK;
+    if (c.initial.two_phase) {
+        need(collision=="MRT" || collision=="BGK","Two-phase collision requires MRT or BGK");
+        for (auto key:{"lesModel","Cs","Cw","wallDamping","lateralBoundary","outletBoundary",
+                       "convectionSpeed","spongeCells","spongeStrength"})
+            need(!d.count(key),std::string(key)+" requires singlePhase");
+        c.two.collision_model=c.two3d.collision_model=collisions.at(collision);
+    }
+    c.single.collision_model=c.single3d.collision_model=collisions.at(collision);
     c.single3d.lattice_model = c.two3d.lattice_model =
         lattice == "D3Q27" ? Lattice3DModel::D3Q27 : Lattice3DModel::D3Q19;
     c.single.tau = c.single3d.tau = number(d, "tau", 0.8);
@@ -572,6 +585,35 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
         open=="legacy"?OpenBoundaryModel::Legacy:OpenBoundaryModel::VelocityPressure;
     if (color) c.two.open_boundary = c.two3d.open_boundary = c.single.flow.open_boundary;
     c.single.flow.interpolated_walls=c.single3d.flow.interpolated_walls=wall=="interpolated";
+    auto& flow=c.single.flow;
+    const auto les=word(d,"lesModel","none");
+    if (les=="Smagorinsky") flow.les=LesModel::Smagorinsky;
+    else if (les=="WALE") flow.les=LesModel::WALE;
+    else if (les=="DynamicSmagorinsky") flow.les=LesModel::DynamicSmagorinsky;
+    else need(les=="none","Unknown lesModel");
+    need(!d.count("Cs") || les=="Smagorinsky" || les=="DynamicSmagorinsky","Cs requires a Smagorinsky model");
+    need(!d.count("Cw") || les=="WALE","Cw requires WALE");
+    flow.smagorinsky=number(d,"Cs",flow.smagorinsky);
+    flow.wale=number(d,"Cw",flow.wale);
+    const auto damping=word(d,"wallDamping","none");
+    need(damping=="none" || damping=="vanDriest","Unknown wallDamping");
+    flow.wall_damping=damping=="vanDriest";
+    const auto lateral=word(d,"lateralBoundary","noSlip");
+    if (lateral=="slip") flow.lateral=LateralBoundary::Slip;
+    else if (lateral=="farField") flow.lateral=LateralBoundary::FarField;
+    else need(lateral=="noSlip","Unknown lateralBoundary");
+    const auto outlet=word(d,"outletBoundary","pressure");
+    if (outlet=="convective") flow.outlet=OutletBoundary::Convective;
+    else if (outlet=="characteristic") flow.outlet=OutletBoundary::Characteristic;
+    else need(outlet=="pressure","Unknown outletBoundary");
+    need(!d.count("convectionSpeed") || outlet=="convective","convectionSpeed requires convective outlet");
+    flow.convection_speed=number(d,"convectionSpeed",flow.convection_speed);
+    flow.sponge_cells=integer(number(d,"spongeCells",0),"spongeCells");
+    need(!d.count("spongeStrength") || flow.sponge_cells>0,"spongeStrength requires spongeCells");
+    flow.sponge_strength=number(d,"spongeStrength",flow.sponge_strength);
+    need(profile=="uniform" || (flow.sponge_cells==0 && lateral!="farField" && outlet!="characteristic"),
+         "Far field, characteristic outlet and sponge require uniform inflow");
+    c.single3d.flow=flow;
     c.parabolic_inlet=profile=="parabolic";
     c.max_mach=number(d,"maxMach",0.15);
     c.density_warning=number(d,"densityWarning",0.01);
@@ -642,6 +684,16 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
     const double requested_steps=number(control,"endTime",100)/units.time_step;
     need(near(requested_steps,std::round(requested_steps)),"endTime must be a multiple of deltaT");
     c.steps = integer(std::round(requested_steps), "endTime/deltaT");
+    if (d.count("forceStart")) {
+        const double start=number(d,"forceStart",0)/units.time_step;
+        need(!c.initial.two_phase && start>=0 && start<c.steps,"forceStart requires a single-phase sampling window");
+        c.force_start=static_cast<int>(std::ceil(start));
+    }
+    if (d.count("referenceArea")) {
+        c.reference_area=number(d,"referenceArea",0);
+        need(!c.initial.two_dimensional && !c.initial.two_phase && c.reference_area>0,
+             "referenceArea must be positive and requires 3D single-phase flow");
+    }
     c.write_interval = integer(number(control, "writeInterval", 10), "writeInterval", true);
     if (d.count("convergence")) {
         auto settings=Cursor(d.at("convergence")).dict();
@@ -682,8 +734,11 @@ static FoamCase load_case(const std::filesystem::path &path, bool regenerate) {
             c.single.flow.force_density[d]*=force_scale;
             c.single.flow.acceleration[d]*=acceleration_scale;
         }
+        if (c.single.flow.outlet==OutletBoundary::Convective)
+            c.single.flow.convection_speed/=units.velocity_scale();
         c.single3d.flow=c.single.flow;
     }
+    if (!s.two_phase) detail::validate_flow_options(c.single.flow,s.two_dimensional);
     auto u = read_field(path / "0" / "U", 3, mesh.centers.size(),units.si);
     transform_field(u,3,[&](Vec v) {for(auto& a:v) a/=units.velocity_scale(); return v;});
     const bool has_rho = std::filesystem::exists(path / "0" / "rho");
@@ -741,6 +796,10 @@ static FoamCase load_case(const std::filesystem::path &path, bool regenerate) {
     s.nx = n[0];
     s.ny = n[1];
     s.nz = n[2];
+    const auto& outer=c.single.flow;
+    need(outer.sponge_cells<s.nx-1,"Sponge must leave two cells upstream");
+    need(open || (outer.outlet==OutletBoundary::Pressure && !outer.sponge_cells &&
+                  outer.lateral!=LateralBoundary::FarField),"Selected boundary requires an open case");
     need(s.nx > 4 && s.ny > 4 && (s.two_dimensional || s.nz > 4),
          "Mesh is too small (need at least 5 lattice nodes per active axis)");
     s.cells.resize(total);
@@ -819,6 +878,7 @@ static FoamCase load_case(const std::filesystem::path &path, bool regenerate) {
         c.reference_length=geometry.empty()?(hi[1]-lo[1]+mesh.spacing[1]):
                           (geometry.front().radius>0?2*geometry.front().radius:geometry.front().hi[1]-geometry.front().lo[1]);
     c.reference_length/=mesh.spacing[0];
+    c.reference_area/=mesh.spacing[0]*mesh.spacing[0];
     bool inlet_seen = false, outlet_seen = false;
     double inlet_rho = 1, inlet_alpha = 1;
     double outlet_rho=1;
@@ -934,6 +994,10 @@ static FoamCase load_case(const std::filesystem::path &path, bool regenerate) {
     c.two.inlet_velocity = c.two3d.inlet_velocity = c.inlet_velocity;
     c.two.rho_high = c.two3d.rho_high = inlet_rho * inlet_alpha;
     c.two.rho_low = c.two3d.rho_low = open ? inlet_rho * (1 - inlet_alpha) : 0.02;
+    if (outer.sponge_cells) for (auto id:c.cell_order) {
+        if (id%s.nx>=static_cast<std::size_t>(s.nx-1-outer.sponge_cells))
+            need(!s.cells[id].solid,"Sponge overlaps an obstacle; shorten spongeCells");
+    }
     sample_pressure_probes(c.initial,c.pressure_probes);
     if (regenerate) {
         detail::report_mesh(c);
@@ -1042,7 +1106,8 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
     auto last=field_report(previous);
     const double reference_speed=c.inlet_velocity>0?c.inlet_velocity:last.speed;
     const double reference_rho=single?(previous.two_dimensional?c.single.initial_rho:c.single3d.initial_rho):1;
-    const double area=previous.two_dimensional?c.reference_length:c.reference_length*c.reference_length;
+    const double area=previous.two_dimensional?c.reference_length:
+        (c.reference_area>0?c.reference_area:c.reference_length*c.reference_length);
     const std::size_t fluid=std::count_if(previous.cells.begin(),previous.cells.end(),
                                         [](const FoamCell& cell){return !cell.solid;});
     std::cout << "units=" << (previous.units.si?"SI":"lattice") << " cells=" << fluid
@@ -1067,6 +1132,9 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
     const bool check_force=reference_speed>0 && area>0 && std::any_of(previous.cells.begin(),previous.cells.end(),
         [](const FoamCell& cell){return cell.solid && cell.obstacle;});
     const double force_scale=check_force?0.5*reference_rho*reference_speed*reference_speed*area:1;
+    need(c.force_start<0 || check_force,"forceStart requires an obstacle and nonzero reference speed");
+    std::vector<double> lift_samples;
+    double drag_sum=0;
     auto settings=c.convergence;
     settings.minimum_steps=std::max(settings.minimum_steps,
         static_cast<int>(std::min(static_cast<double>(c.steps),std::ceil(c.inlet_ramp_steps))));
@@ -1153,6 +1221,10 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
             wall_exchange+=d.wall_mass_exchange;
             summary.drag=d.obstacle_force[0]/force_scale;
             summary.lift=d.obstacle_force[1]/force_scale;
+            if (c.force_start>=0 && step>=c.force_start) {
+                drag_sum+=summary.drag;
+                lift_samples.push_back(summary.lift);
+            }
             drag_min=std::min(drag_min,summary.drag); drag_max=std::max(drag_max,summary.drag);
             lift_min=std::min(lift_min,summary.lift); lift_max=std::max(lift_max,summary.lift);
         }
@@ -1177,6 +1249,8 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
                       << " flux(in,out)=" << report.inlet << ',' << report.outlet;
             if constexpr (single) {
                 need(mach<=c.max_mach,"Computed Mach exceeds maxMach; reduce deltaT/velocity");
+                if (!current.nu_t.empty())
+                    std::cout << " maxNuT_LU=" << *std::max_element(current.nu_t.begin(),current.nu_t.end());
                 const auto d=solver.diagnostics();
                 const double balance=report.mass-last.mass-boundary_exchange-wall_exchange;
                 std::cout << " massBalance=" << balance << " wallMass=" << wall_exchange
@@ -1212,6 +1286,37 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
             io_seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-tick).count();
         }
         if (summary.converged) break;
+    }
+    if (!lift_samples.empty()) {
+        double mean=0, variance=0;
+        for (double v:lift_samples) mean+=v;
+        mean/=lift_samples.size();
+        for (double& v:lift_samples) { v-=mean; variance+=v*v; }
+        summary.drag_mean=drag_sum/lift_samples.size();
+        summary.lift_rms=std::sqrt(variance/lift_samples.size());
+        std::cout << "forceSamples=" << lift_samples.size() << " meanCd=" << summary.drag_mean
+                  << " meanCl=" << mean << " rmsClFluctuation=" << summary.lift_rms;
+        // 带滞回的上穿零点法，至少三个完整周期且各周期离均值不超过 15% 才报告主频。
+        std::vector<double> crossings;
+        bool armed=false;
+        for (std::size_t i=1;i<lift_samples.size() && summary.lift_rms>1.e-6;++i) {
+            const double a=lift_samples[i-1],b=lift_samples[i];
+            if (a < -0.5*summary.lift_rms) armed=true;
+            if (armed && a<=0 && b>0) { crossings.push_back(i-b/(b-a)); armed=false; }
+        }
+        if (crossings.size()>=4) {
+            const double period=(crossings.back()-crossings.front())/(crossings.size()-1);
+            bool consistent=true;
+            for (std::size_t i=1;i<crossings.size();++i)
+                if (std::abs(crossings[i]-crossings[i-1]-period)>0.15*period) consistent=false;
+            if (consistent) {
+                summary.strouhal=c.reference_length/(period*reference_speed);
+                std::cout << " cycles=" << crossings.size()-1 << " frequency=" << 1/(period*c.initial.units.time_step);
+            }
+        }
+        if (summary.strouhal>0) std::cout << " St=" << summary.strouhal;
+        else std::cout << " St=unresolved";
+        std::cout << '\n';
     }
     std::cout << "computeSeconds=" << compute_seconds << " outputSeconds=" << io_seconds
               << " fluidMLUPS=" << (compute_seconds>0?fluid*static_cast<double>(summary.steps)/compute_seconds/1e6:0) << '\n';
@@ -1526,6 +1631,8 @@ void refine_foam_case(const std::filesystem::path& source,
     const int interval=integer(number(control,"writeInterval",10)*factor*factor,"refined writeInterval",true);
     std::ostringstream dt_text; dt_text << std::setprecision(17) << dt;
     control["deltaT"]={dt_text.str()}; control["writeInterval"]={std::to_string(interval)};
+    if (config.count("spongeCells"))
+        config["spongeCells"]={std::to_string(integer(number(config,"spongeCells",0)*factor,"spongeCells"))};
     if (config.count("convergence")) {
         auto settings=Cursor(config.at("convergence")).dict();
         if (settings.count("interval")) settings["interval"]={std::to_string(integer(

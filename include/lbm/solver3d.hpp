@@ -48,6 +48,8 @@ public:
     FoamSnapshot openfoam_snapshot() const;
     // 用宏观初始场构造平衡分布，不代表非平衡分布的断点续算。
     void initialize_fields(const FoamSnapshot& input);
+    // 全周期初场：第 0 步的 LES 导数也跨周期面取样。
+    void initialize_periodic_fields(const FoamSnapshot& input);
 
 private:
     Grid3D grid_;
@@ -55,6 +57,8 @@ private:
     std::vector<GeometryCell> geometry_cells_;
     bool masked_flow_initialized_ = false;
     std::vector<WallNode> wall_nodes_;
+    std::vector<double> nu_t_;
+    bool periodic_step_ = false;
     std::vector<WallLink> wall_links_;
     BoundaryDiagnostics boundary_diagnostics_{};
     std::array<double,3> origin_{}, spacing_{1,1,1};
@@ -64,7 +68,7 @@ private:
     void collide(bool fluid_only);
     void stream_periodic();
     void stream_lid_driven_cavity(double lid_velocity);
-    void stream_masked_flow();
+    void stream_masked_flow(double inlet_velocity);
     void apply_masked_boundaries(double inlet_velocity);
     void compute_macroscopic(bool fluid_only, double lid_velocity = 0.0);
     bool is_outside(int x, int y, int z) const;

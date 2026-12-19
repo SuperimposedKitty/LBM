@@ -1,0 +1,24 @@
+FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    location "system";
+    object lbmDict;
+}
+model singlePhase;
+lattice D2Q9;
+collision CentralMoment;
+tau 0.5096;
+lesModel none;
+openBoundary velocityPressure;
+wallBoundary interpolated;
+lateralBoundary slip;
+outletBoundary convective;
+convectionSpeed 0.04;
+spongeCells 16;
+spongeStrength 0.15;
+inletRampTime 1200;
+maxMach 0.19;
+referenceLength 8;
+forceStart 10000;

@@ -8,7 +8,10 @@ namespace lbm {
 
 enum class CollisionModel {
     MRT,
-    BGK
+    BGK,
+    Regularized,
+    CentralMoment,
+    Cumulant
 };
 
 struct MrtRelaxationRates {

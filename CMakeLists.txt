@@ -51,6 +51,7 @@ add_library(lbm
     src/foam_case.cpp
     src/triangle_surface.cpp
     src/voxel_mesh.cpp
+    src/les.cpp
     src/pressure_probes.cpp
     src/openfoam.cpp
     src/collision.cpp
@@ -171,6 +172,9 @@ include(CTest)
 add_executable(lbm_cylinder_validation examples/cylinder_validation.cpp)
 target_link_libraries(lbm_cylinder_validation PRIVATE lbm)
 configure_lbm_target(lbm_cylinder_validation)
+add_executable(lbm_les_validation examples/les_validation.cpp)
+target_link_libraries(lbm_les_validation PRIVATE lbm)
+configure_lbm_target(lbm_les_validation)
 foreach(tool lbm_blockMesh lbm_setFields lbm_solver lbm_refineCase lbm_surfaceCheck lbm_voxelMesh lbm_checkMesh)
     add_executable(${tool} examples/foam_case_main.cpp)
     target_link_libraries(${tool} PRIVATE lbm)
@@ -178,6 +182,11 @@ foreach(tool lbm_blockMesh lbm_setFields lbm_solver lbm_refineCase lbm_surfaceCh
     configure_lbm_target(${tool})
 endforeach()
 if(BUILD_TESTING)
+    add_executable(lbm_les_tests tests/les.cpp)
+    target_link_libraries(lbm_les_tests PRIVATE lbm)
+    configure_lbm_target(lbm_les_tests)
+    add_test(NAME lbm_les COMMAND $<TARGET_FILE:lbm_les_tests>)
+
     add_executable(lbm_surface_tests tests/surface.cpp)
     target_link_libraries(lbm_surface_tests PRIVATE lbm)
     target_include_directories(lbm_surface_tests PRIVATE src)

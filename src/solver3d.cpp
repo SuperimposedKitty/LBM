@@ -1,4 +1,6 @@
 #include "lbm/solver3d.hpp"
+#include "les.hpp"
+#include "outer_boundary.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -17,6 +19,9 @@ Solver3D::Solver3D(int nx, int ny, int nz, Solver3DConfig config)
     : grid_(nx, ny, nz, config.lattice_model),
       config_(config) {
     detail::validate_flow_options(config_.flow, false);
+    detail::validate_layer(config_.flow,nx);
+    if (config_.collision_model==CollisionModel::Cumulant && config_.lattice_model!=Lattice3DModel::D3Q27)
+        throw std::invalid_argument("Cumulant collision requires D3Q27.");
     detail::validate_collision_parameters3d(
         config_.collision_model, config_.tau, config_.mrt);
     if (!std::isfinite(config_.initial_rho) || config_.initial_rho <= 0.0) {
@@ -44,6 +49,7 @@ void Solver3D::initialize_shear_wave(double amplitude, int mode) {
         throw std::invalid_argument("Shear-wave amplitude must be finite and mode positive.");
     }
     masked_flow_initialized_ = false;
+    periodic_step_=true;
     geometry_cells_.clear();
     wall_nodes_.clear();
     wall_links_.clear();
@@ -62,6 +68,7 @@ void Solver3D::initialize_shear_wave(double amplitude, int mode) {
 }
 
 void Solver3D::initialize_lid_driven_cavity(double lid_velocity) {
+    periodic_step_=false;
     if (!std::isfinite(lid_velocity)) {
         throw std::invalid_argument("Lid velocity must be finite.");
     }
@@ -104,6 +111,7 @@ void Solver3D::initialize_masked_flow(
     }
 
     geometry_cells_ = mask.cells();
+    periodic_step_=false;
     origin_={}; spacing_={1,1,1}; units_={}; boundary_diagnostics_={};
     wall_nodes_.assign(grid_.rho.size(),{});
     wall_links_.clear();
@@ -163,7 +171,7 @@ void Solver3D::step_masked_flow(double inlet_velocity) {
     }
     compute_macroscopic(true);
     collide(true);
-    stream_masked_flow();
+    stream_masked_flow(inlet_velocity);
     apply_masked_boundaries(inlet_velocity);
     compute_macroscopic(true);
 }
@@ -246,6 +254,8 @@ void Solver3D::set_equilibrium_cell(
 }
 
 void Solver3D::collide(bool fluid_only) {
+    periodic_step_=!fluid_only;
+    detail::eddy_viscosity(nu_t_,grid_,config_.flow,wall_nodes_,config_.tau,periodic_step_);
     for (int z = 0; z < grid_.nz; ++z) {
         for (int y = 0; y < grid_.ny; ++y) {
             for (int x = 0; x < grid_.nx; ++x) {
@@ -267,7 +277,7 @@ void Solver3D::collide(bool fluid_only) {
                     grid_.ux[s],
                     grid_.uy[s],
                     grid_.uz[s],
-                    config_.tau,
+                    config_.tau+(nu_t_.empty()?0:3*nu_t_[s]),
                     config_.collision_model,
                     config_.mrt, source);
                 for (int q = 0; q < grid_.q; ++q) {
@@ -335,7 +345,7 @@ void Solver3D::stream_lid_driven_cavity(double lid_velocity) {
     grid_.f.swap(grid_.f_next);
 }
 
-void Solver3D::stream_masked_flow() {
+void Solver3D::stream_masked_flow(double inlet_velocity) {
     const auto& lattice = lattice3d(config_.lattice_model);
     // 稀疏表与迁移的遍历顺序相同，无需给每个体素分配 27 个距离。
     auto link=wall_links_.begin();
@@ -358,6 +368,16 @@ void Solver3D::stream_masked_flow() {
                         const auto s = grid_.scalar_index(x,y,z);
                         const int opposite = lattice.opposite[q];
                         const double outgoing = grid_.f[grid_.dist_index(x,y,z,q)];
+                        if (config_.flow.lateral!=LateralBoundary::NoSlip && !is_outside(dx,dy,dz)) {
+                            const bool sy=(dy==0 || dy==grid_.ny-1) && dy!=y;
+                            const bool sz=(dz==0 || dz==grid_.nz-1) && dz!=z && !config_.flow.periodic_z;
+                            const int ry=sy?y:dy, rz=sz?z:dz;
+                            if ((sy || sz) && !grid_.solid[grid_.scalar_index(dx,ry,rz)]) {
+                                detail::scatter_side(lattice,config_.flow,q,sy,sz,outgoing,inlet_velocity,
+                                    grid_.f_next.data()+grid_.dist_index(dx,ry,rz,0),boundary_diagnostics_);
+                                continue;
+                            }
+                        }
                         double fraction = 0.5, behind = outgoing, correction = 0;
                         const WallNode* wall = !is_outside(dx,dy,dz) && !wall_nodes_.empty()
                             ? &wall_nodes_[grid_.scalar_index(dx,dy,dz)] : nullptr;
@@ -415,6 +435,10 @@ void Solver3D::apply_masked_boundaries(double inlet_velocity) {
             for (int x = 0; x < grid_.nx; ++x) {
                 const std::size_t s = grid_.scalar_index(x, y, z);
                 const GeometryCell cell = geometry_cells_[s];
+                if (config_.flow.sponge_cells && x>=grid_.nx-1-config_.flow.sponge_cells &&
+                    x<grid_.nx-1 && !grid_.solid[s])
+                    detail::sponge(config_.flow,lattice,x,grid_.nx,inlet_velocity,
+                                   grid_.f.data()+grid_.dist_index(x,y,z,0),boundary_diagnostics_);
                 if (cell!=GeometryCell::Inlet && cell!=GeometryCell::Outlet) continue;
                 double before=0;
                 for (int q=0; q<grid_.q; ++q) before+=grid_.f[grid_.dist_index(x,y,z,q)];
@@ -423,9 +447,10 @@ void Solver3D::apply_masked_boundaries(double inlet_velocity) {
                     for (int q=0; q<grid_.q; ++q) f[q]=grid_.f[grid_.dist_index(x,y,z,q)];
                     const auto source=grid_.scalar_index(cell==GeometryCell::Inlet?x+1:x-1,y,z);
                     const double scale=wall_nodes_.empty()?1:wall_nodes_[s].inlet_scale;
-                    detail::reconstruct_x_boundary(f,lattice,config_.flow,cell==GeometryCell::Inlet,
+                    detail::open_face(f,lattice,config_.flow,cell==GeometryCell::Inlet,
                         {inlet_velocity*scale,cell==GeometryCell::Inlet?0:grid_.uy[source],
-                                              cell==GeometryCell::Inlet?0:grid_.uz[source]});
+                                              cell==GeometryCell::Inlet?0:grid_.uz[source]},
+                        grid_.f_next.data()+s*grid_.q,grid_.f.data()+source*grid_.q);
                     for (int q=0; q<grid_.q; ++q) grid_.f[grid_.dist_index(x,y,z,q)]=f[q];
                 } else if (cell == GeometryCell::Inlet) {
                     const int source_x = 1;
@@ -531,6 +556,9 @@ FoamSnapshot Solver3D::openfoam_snapshot() const {
     snapshot.two_phase = false;
     snapshot.origin=origin_; snapshot.spacing=spacing_; snapshot.units=units_;
     snapshot.wall_links=wall_links_;
+    snapshot.periodic={periodic_step_ || config_.flow.periodic_x,periodic_step_,
+                       periodic_step_ || config_.flow.periodic_z};
+    detail::eddy_viscosity(snapshot.nu_t,grid_,config_.flow,wall_nodes_,config_.tau,periodic_step_);
     snapshot.cells.resize(grid_.rho.size());
     for (std::size_t i = 0; i < snapshot.cells.size(); ++i) {
         auto& cell = snapshot.cells[i];
@@ -548,6 +576,15 @@ FoamSnapshot Solver3D::openfoam_snapshot() const {
         }
     }
     return snapshot;
+}
+
+void Solver3D::initialize_periodic_fields(const FoamSnapshot& input) {
+    for (const auto& c:input.cells)
+        if (c.solid || c.boundary!=0)
+            throw std::invalid_argument("Periodic fields require only interior fluid cells");
+    initialize_fields(input);
+    masked_flow_initialized_=false;
+    periodic_step_=true;
 }
 
 void Solver3D::initialize_fields(const FoamSnapshot& input) {
@@ -572,6 +609,7 @@ void Solver3D::initialize_fields(const FoamSnapshot& input) {
         previous=id*grid_.q+q;
     }
     wall_links_=input.wall_links;
+    periodic_step_=false;
     geometry_cells_.resize(input.cells.size());
     origin_=input.origin; spacing_=input.spacing; units_=input.units; boundary_diagnostics_={};
     wall_nodes_.resize(input.cells.size());

@@ -11,6 +11,9 @@
 namespace lbm {
 
 enum class OpenBoundaryModel { Legacy, VelocityPressure };
+enum class LesModel { None, Smagorinsky, WALE, DynamicSmagorinsky };
+enum class LateralBoundary { NoSlip, Slip, FarField };
+enum class OutletBoundary { Pressure, Convective, Characteristic };
 
 struct SinglePhaseOptions {
     // 体积力 F 与加速度 a 分开给定，总力密度为 F + rho*a，均使用格子单位。
@@ -22,6 +25,15 @@ struct SinglePhaseOptions {
     bool periodic_x = false;
     bool periodic_z = false;
     bool regularized_inlet = false; // 仅在速度入口重构后投影到二阶矩，默认保持原边界。
+    LesModel les = LesModel::None;
+    double smagorinsky = 0.16;
+    double wale = 0.5;
+    bool wall_damping = false;
+    LateralBoundary lateral = LateralBoundary::NoSlip;
+    OutletBoundary outlet = OutletBoundary::Pressure;
+    double convection_speed = 0.05;
+    int sponge_cells = 0;
+    double sponge_strength = 0.05;
 };
 
 struct BoundaryDiagnostics {
@@ -44,6 +56,15 @@ struct WallNode {
 
 namespace detail {
 inline void validate_flow_options(const SinglePhaseOptions& o, bool two_d) {
+    if (!(o.smagorinsky>0 && o.smagorinsky<=1 && o.wale>0 && o.wale<=1) ||
+        (o.wall_damping && o.les==LesModel::None))
+        throw std::invalid_argument("Invalid LES coefficients or wall damping without LES");
+    if (o.sponge_cells<0 || !(o.sponge_strength>0 && o.sponge_strength<=1) ||
+        !(o.convection_speed>0 && o.convection_speed<=1))
+        throw std::invalid_argument("Invalid sponge or convection settings");
+    if ((o.outlet!=OutletBoundary::Pressure || o.sponge_cells ||
+         o.lateral==LateralBoundary::FarField) && o.open_boundary!=OpenBoundaryModel::VelocityPressure)
+        throw std::invalid_argument("Outlet and far-field options require velocityPressure");
     if (o.regularized_inlet && o.open_boundary!=OpenBoundaryModel::VelocityPressure)
         throw std::invalid_argument("Regularized inlet requires velocityPressure boundaries.");
     if (!std::isfinite(o.outlet_density) || o.outlet_density <= 0)
@@ -83,7 +104,7 @@ void regularize_boundary(Population& f, const Lattice3DDescriptor& l) {
     std::array<std::array<double,3>,3> second{};
     const int dimensions=l.q==D2Q9::q?2:3;
     for (int q=0; q<l.q; ++q) {
-        if (!std::isfinite(f[q])) throw std::runtime_error("Non-finite regularized inlet population.");
+        if (!std::isfinite(f[q])) throw std::runtime_error("Non-finite population during regularization.");
         const std::array<int,3> c{l.cx[q],l.cy[q],l.cz[q]};
         rho+=f[q];
         for (int a=0; a<dimensions; ++a) {
@@ -91,7 +112,7 @@ void regularize_boundary(Population& f, const Lattice3DDescriptor& l) {
             for (int b=0; b<dimensions; ++b) second[a][b]+=c[a]*c[b]*f[q];
         }
     }
-    if (!(rho>0) || !std::isfinite(rho)) throw std::runtime_error("Invalid regularized inlet density.");
+    if (!(rho>0) || !std::isfinite(rho)) throw std::runtime_error("Invalid density during regularization.");
     for (int a=0; a<dimensions; ++a) second[a][a]-=rho/3;
     for (int q=0; q<l.q; ++q) {
         const std::array<int,3> c{l.cx[q],l.cy[q],l.cz[q]};

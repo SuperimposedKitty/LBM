@@ -54,7 +54,7 @@ void prepare_output(const std::filesystem::path& directory) {
     const auto manifest = directory / ".lbm-times";
     const std::set<std::string> fields{
         "U", "speed", "vorticity", "divergence", "rho", "p", "porosity", "rhoA", "rhoB",
-        "alpha.A", "alpha.B", "phase", "pBulk"};
+        "alpha.A", "alpha.B", "phase", "pBulk", "nuT"};
     auto check_path = [&](const std::filesystem::path& path) {
         auto current = directory;
         for (const auto& part : path.lexically_relative(directory)) {
@@ -132,8 +132,11 @@ double detail::velocity_derivative(const FoamSnapshot& s, std::size_t id, int ax
                               static_cast<int>(id/s.nx/s.ny)};
     const int extent[3]={s.nx,s.ny,s.nz};
     auto neighbor=[&](int direction)->const FoamCell* {
-        const int position=coordinate[axis]+direction;
-        if (position<0 || position>=extent[axis]) return nullptr;
+        int position=coordinate[axis]+direction;
+        if (position<0 || position>=extent[axis]) {
+            if (!s.periodic[axis]) return nullptr;
+            position=position<0?extent[axis]-1:0;
+        }
         int xyz[3]={coordinate[0],coordinate[1],coordinate[2]}; xyz[axis]=position;
         const auto index=(static_cast<std::size_t>(xyz[2])*s.ny+xyz[1])*s.nx+xyz[0];
         return s.cells[index].solid?nullptr:&s.cells[index];
@@ -176,9 +179,13 @@ void validate_initial_snapshot(const FoamSnapshot& s) {
 
 void OpenFoamWriter::validate(const FoamSnapshot& s) const {
     cell_count(s);
+    if (s.nu_t.size()!=topology_.nu_t.size() || (!s.nu_t.empty() && s.nu_t.size()!=s.cells.size()))
+        throw std::invalid_argument("Inconsistent LES field size");
+    for (double nu:s.nu_t) if (!std::isfinite(nu) || nu<0)
+        throw std::invalid_argument("Invalid SGS viscosity");
     if (s.nx != topology_.nx || s.ny != topology_.ny || s.nz != topology_.nz ||
         s.two_dimensional != topology_.two_dimensional || s.two_phase != topology_.two_phase ||
-        s.interaction_strength != topology_.interaction_strength ||
+        s.interaction_strength != topology_.interaction_strength || s.periodic!=topology_.periodic ||
         s.origin != topology_.origin || s.spacing != topology_.spacing || s.units != topology_.units)
         throw std::invalid_argument("OpenFOAM snapshot topology/model changed.");
     if (!std::isfinite(s.interaction_strength)) throw std::invalid_argument("Invalid interaction strength.");
@@ -367,6 +374,11 @@ void OpenFoamWriter::write(int step, const FoamSnapshot& s) const {
     field("p", false, [&](auto& out, const FoamCell& c, std::size_t) { out << s.units.pressure(c.rho); },
           s.units.si?"[1 -1 -2 0 0 0 0]":"[0 0 0 0 0 0 0]");
     field("porosity", false, [](auto& out, const FoamCell& c, std::size_t) { out << c.porosity; });
+    if (!s.nu_t.empty()) {
+        const double scale=s.units.si?s.units.length_step*s.units.length_step/s.units.time_step:1;
+        field("nuT",false,[&](auto& out,const FoamCell&,std::size_t i){out << s.nu_t[i]*scale;},
+              s.units.si?"[0 2 -1 0 0 0 0]":"[0 0 0 0 0 0 0]");
+    }
     if (s.two_phase) {
         field("rhoA", false, [](auto& out, const FoamCell& c, std::size_t) { out << c.rho_a; });
         field("rhoB", false, [](auto& out, const FoamCell& c, std::size_t) { out << c.rho_b; });

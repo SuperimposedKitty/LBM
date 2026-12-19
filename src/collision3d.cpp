@@ -1,4 +1,5 @@
 #include "lbm/collision3d.hpp"
+#include "advanced_collision.hpp"
 
 #include <algorithm>
 #include <array>
@@ -111,7 +112,9 @@ double relaxed_mode(
 
 void validate_collision_parameters3d(
     CollisionModel model, double tau, const MrtRelaxationRates3D& rates) {
-    if (model != CollisionModel::MRT && model != CollisionModel::BGK) {
+    if (model != CollisionModel::MRT && model != CollisionModel::BGK &&
+        model != CollisionModel::Regularized && model != CollisionModel::CentralMoment &&
+        model != CollisionModel::Cumulant) {
         throw std::invalid_argument("Unknown collision model.");
     }
     if (!std::isfinite(tau) || tau <= 0.5) {
@@ -189,11 +192,17 @@ void collide_population3d(
     double momentum_relaxation) {
     validate_collision_parameters3d(collision_model, tau, rates);
     const auto& lattice = lattice3d(lattice_model);
+    if (collision_model==CollisionModel::CentralMoment || collision_model==CollisionModel::Cumulant) {
+        collide_central(lattice,population.data(),source.data(),rho,{ux,uy,uz},tau,
+                        collision_model==CollisionModel::Cumulant);
+        return;
+    }
     const D3Population equilibrium_values =
         equilibrium_population3d(lattice_model, rho, ux, uy, uz);
     const double shear_rate = 1.0 / tau;
 
-    if (collision_model == CollisionModel::BGK) {
+    if (collision_model == CollisionModel::BGK || collision_model == CollisionModel::Regularized) {
+        if (collision_model==CollisionModel::Regularized) regularize_boundary(population,lattice);
         const double force_factor = 1.0 - 0.5 * shear_rate;
         for (int q = 0; q < lattice.q; ++q) {
             population[q] += -shear_rate * (population[q] - equilibrium_values[q]) +

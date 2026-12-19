@@ -1,4 +1,5 @@
 #include "lbm/collision.hpp"
+#include "advanced_collision.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -17,7 +18,8 @@ void validate_rate(double rate, const char* name) {
 
 void validate_collision_parameters(
     CollisionModel model, double tau, const MrtRelaxationRates& rates) {
-    if (model != CollisionModel::MRT && model != CollisionModel::BGK) {
+    if (model != CollisionModel::MRT && model != CollisionModel::BGK &&
+        model != CollisionModel::Regularized && model != CollisionModel::CentralMoment) {
         throw std::invalid_argument("Unknown collision model.");
     }
     if (!std::isfinite(tau) || tau <= 0.5) {
@@ -112,10 +114,15 @@ void collide_population(
     const MrtRelaxationRates& rates,
     const D2Q9Population& source,
     double momentum_relaxation) {
+    if (model==CollisionModel::CentralMoment) {
+        collide_central(flow_lattice2d(),population.data(),source.data(),rho,{ux,uy,0},tau,false);
+        return;
+    }
     const D2Q9Population equilibrium_values = equilibrium_population(rho, ux, uy);
     const double shear_rate = 1.0 / tau;
 
-    if (model == CollisionModel::BGK) {
+    if (model == CollisionModel::BGK || model == CollisionModel::Regularized) {
+        if (model==CollisionModel::Regularized) regularize_boundary(population,flow_lattice2d());
         for (int q = 0; q < D2Q9::q; ++q) {
             population[q] -= shear_rate * (population[q] - equilibrium_values[q]);
             population[q] += (1.0 - 0.5 * shear_rate) * source[q];

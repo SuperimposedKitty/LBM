@@ -40,6 +40,8 @@ struct FoamSnapshot {
     std::array<double, 3> spacing{1.0, 1.0, 1.0};
     UnitScale units{};
     std::vector<WallLink> wall_links;
+    std::vector<double> nu_t; // 可选 LES 亚格子运动黏度，内部采用格子单位
+    std::array<bool,3> periodic{}; // 导出涡量和散度时跨周期面取中心差分
 };
 
 // 文件导入与公开初始化接口共用校验，失败时不修改求解器状态。

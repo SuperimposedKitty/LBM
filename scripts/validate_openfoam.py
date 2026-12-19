@@ -1,6 +1,7 @@
 """用独立 VTK OpenFOAM 读取器验证案例；仅为可选测试依赖。"""
 
 import argparse
+import math
 from pathlib import Path
 
 from vtkmodules.vtkIOGeometry import vtkOpenFOAMReader
@@ -19,6 +20,7 @@ def validate(marker):
     assert times is not None and times.GetNumberOfValues() > 0, marker
     assert times.GetValue(0) == 0, (marker, "Missing initial time")
     count = None
+    has_les = (marker.parent / "0" / "nuT").is_file()
     for index in range(times.GetNumberOfValues()):
         time = times.GetValue(index)
         reader.UpdateTimeStep(time)
@@ -35,6 +37,10 @@ def validate(marker):
             array = data.GetArray(name)
             assert array is not None and array.GetNumberOfTuples() == count, (marker, name)
         assert data.GetArray("U").GetNumberOfComponents() == 3, marker
+        if has_les:
+            nu = data.GetArray("nuT")
+            assert nu is not None and nu.GetNumberOfTuples() == count, (marker, time, "nuT")
+            assert all(math.isfinite(v) and v >= 0 for v in nu), (marker, time, "invalid nuT")
         a, b = data.GetArray("alpha.A"), data.GetArray("alpha.B")
         if a is not None:
             assert b is not None and data.GetArray("pBulk") is not None, marker

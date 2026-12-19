@@ -1,0 +1,11 @@
+FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object lbmGeometry;
+}
+solids
+(
+    sphere { centre (14 12 12); radius 4; }
+);

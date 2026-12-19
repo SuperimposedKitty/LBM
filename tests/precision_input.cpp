@@ -51,7 +51,8 @@ int main() {
         copy_inputs(source,coarse);
         write(coarse/"system"/"lbmDict",read(coarse/"system"/"lbmDict")+
               "\nconvergence { enabled false; interval 80; minTime 0.1; consecutiveWindows 3; }\n"
-              "inletBoundary regularized;\n");
+              "inletBoundary regularized;\nlesModel WALE;\noutletBoundary convective;\n"
+              "convectionSpeed 0.02;\nspongeCells 8;\nforceStart 0.125;\n");
         lbm::refine_foam_case(coarse,fine,2);
         lbm::block_mesh_case(coarse); lbm::block_mesh_case(fine);
         auto a=lbm::read_foam_case(coarse), b=lbm::read_foam_case(fine);
@@ -63,6 +64,17 @@ int main() {
               b.convergence.minimum_steps==4*a.convergence.minimum_steps,
               "Refinement changed physical monitoring interval/minTime");
         const auto coarse_dict=read(coarse/"system"/"lbmDict");
+        check(a.single.flow.les==lbm::LesModel::WALE && b.single.flow.les==a.single.flow.les &&
+              std::abs(a.single.flow.convection_speed-.01)<1.e-13 &&
+              std::abs(b.single.flow.convection_speed-.005)<1.e-13 &&
+              a.single.flow.sponge_cells==8 && b.single.flow.sponge_cells==16 &&
+              a.force_start==2000 && b.force_start==8000,"LES or SI outlet refinement mismatch");
+        for (const auto* extra:{"Cs 0.2;","Cw -1;","referenceArea 2;"}) {
+            write(coarse/"system"/"lbmDict",coarse_dict+"\n"+extra);
+            rejects([&]{lbm::read_foam_case(coarse);});
+        }
+        write(coarse/"system"/"lbmDict",replace(coarse_dict,"collision MRT;","collision Cumulant;"));
+        rejects([&]{lbm::read_foam_case(coarse);});
         write(coarse/"system"/"lbmDict",replace(coarse_dict,"inletBoundary regularized;","inletBoundary invalid;"));
         rejects([&]{lbm::read_foam_case(coarse);});
         write(coarse/"system"/"lbmDict",replace(coarse_dict,"openBoundary velocityPressure;","openBoundary legacy;"));
@@ -122,11 +134,15 @@ int main() {
         lbm::Solver solver(c.initial.nx,c.initial.ny,c.single); solver.initialize_fields(c.initial);
         auto snapshot=solver.openfoam_snapshot();
         snapshot.origin=c.initial.origin; snapshot.spacing=c.initial.spacing; snapshot.units=c.initial.units;
+        snapshot.nu_t.assign(snapshot.cells.size(),.002);
         auto output=root/"output";
         {
             lbm::OpenFoamWriter writer(output,snapshot); writer.write(0,snapshot); writer.write(3,snapshot);
         }
         check(std::filesystem::exists(output/"0.0001875"/"p"),"Physical output time missing");
+        check(std::abs(first_scalar(output/"0"/"nuT")-5.e-7)<1.e-15 &&
+              read(output/"0"/"nuT").find("dimensions [0 2 -1 0 0 0 0]")!=std::string::npos,
+              "Physical eddy viscosity conversion failed");
         check(std::abs(first_scalar(output/"0"/"p")-101325.3)<1e-8 &&
                   std::abs(first_scalar(output/"0"/"rho")-1000.225)<1e-8,
               "Physical pressure/density round trip failed");
@@ -134,9 +150,9 @@ int main() {
               "Physical pressure dimensions lost");
         check(std::abs(first_scalar(output/"0"/"speed")-std::sqrt(0.01*0.01+0.002*0.002))<1e-12,
               "Physical velocity round trip failed");
-        {
-            lbm::OpenFoamWriter writer(output,snapshot); writer.write(0,snapshot);
-        }
+        snapshot.nu_t.clear();
+        lbm::OpenFoamWriter(output,snapshot).write(0,snapshot);
+        check(!std::filesystem::exists(output/"0"/"nuT"),"LES field survived laminar rerun");
         check(!std::filesystem::exists(output/"0.0001875"),"Physical old time survived rerun");
         write(initial/"system"/"lbmDict",dict+"\ntau 0.8;\n");
         rejects([&]{lbm::read_foam_case(initial);});

@@ -10,6 +10,8 @@ namespace lbm::detail {
 
 template<class Config>
 void validate_phase_model(const Config& c) {
+    if (c.collision_model!=CollisionModel::MRT && c.collision_model!=CollisionModel::BGK)
+        throw std::invalid_argument("Two-phase solvers require MRT or BGK collision.");
     if (c.open_boundary == OpenBoundaryModel::VelocityPressure &&
         (c.phase_model != TwoPhaseModel::ColorGradient ||
          !(c.outlet_density > 0) || !std::isfinite(c.outlet_density)))

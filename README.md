@@ -14,6 +14,7 @@
 - D3Q27 三维体素两相驱替
 - D3Q27 三维液滴撞击与铺展
 - STL/OBJ 导入、三维体素化和简化艇体绕流
+- 单相正则化、中心矩与 D3Q27 累积量碰撞，三种 LES 闭合及绕流、通道、涡衰减验证
 
 所有案例仅按输出间隔保存 OpenFOAM 网格与完整场时间序列，不再生成 SVG，统一写入项目根目录下的 `result` 文件夹。
 `result` 与 `src` 同级；程序使用编译期写入的绝对路径，因此从 VSCode 运行或直接双击 exe 都会输出到同一个位置。
@@ -54,7 +55,7 @@ cases/channel2d/
 结果写到 `result/openfoam/channel2d/lbm.foam`，不会覆盖输入案例的 `0/` 和网格。重复求解仍覆盖同名结果。
 不同输入目录的末级名称应不同，否则它们对应相同结果目录。
 
-提供八个模板：
+提供十个模板：
 
 | 案例目录 | 模型 | 可修改内容 |
 | --- | --- | --- |
@@ -66,6 +67,8 @@ cases/channel2d/
 | `cases/colorWetting2d` | D2Q9 颜色梯度静滴 | 下壁接触角、表面张力、界面锐化 |
 | `cases/colorDisplacement3d` | D3Q27 颜色梯度驱替 | 纯 A 驱替纯 B，定速入口、定压出口和多孔区 |
 | `cases/hull3d` | D3Q19 单相艇体绕流 | STL/OBJ、尺寸、姿态、流速、曲面反弹 |
+| `cases/cylinderWake2d` | D2Q9 圆柱涡街 | Re=100，中心矩、滑移侧面、对流出口、升阻力与频率 |
+| `cases/sphereLes3d` | D3Q27 球体绕流 | Re=60，累积量、WALE、远场侧面、特征出口 |
 
 运行 `lbm_blockMesh` 重建网格后，需运行一次 `lbm_setFields` 应用区域初值。例如：
 `channel2d` 把圆柱写入 `0/solid`，`closed3d` 把初始速度层写入 `0/U`。
@@ -80,6 +83,38 @@ cases/channel2d/
 将种子线放在圆柱上游、跨过通道高度。后期流场趋于稳定，时间动画变化较小；流线显示的是流动路径，
 不是随时间移动的粒子。`closed3d` 是有限初始扰动的衰减实验，不是持续驱动流；用切片显示 `vorticity` 更合适。
 `channel2d` 仍是格子单位案例，单独改变格点数不能视为网格收敛验证。SI 案例的等物理条件细化见下节；低雷诺数流动不保证出现交替脱落涡街。
+
+### 单相尾流与 LES
+
+在项目根目录运行。以下命令用模板重置初值，修改过的初场请先保留副本。
+
+```powershell
+foreach ($case in "cylinderWake2d", "sphereLes3d") {
+    .\bin\lbm_blockMesh.exe -case ".\cases\$case"
+    .\bin\lbm_setFields.exe -case ".\cases\$case"
+    .\bin\lbm_checkMesh.exe -case ".\cases\$case"
+    .\bin\lbm_solver.exe -case ".\cases\$case"
+}
+.\bin\lbm_les_validation.exe
+```
+
+最后一条命令独立生成 `taylorGreen3d`（三向周期、WALE）和 `channelLes3d`（流向与展向周期、体力驱动、动态 Smagorinsky 和近壁阻尼）。这两种周期初场由 C++ 构造，文件入口仍不解析 cyclic patch。
+
+用 ParaView 打开 `result/openfoam/<案例名>/lbm.foam`，关闭 Skip Zero Time，勾选 internalMesh 和所需字段。圆柱用 `vorticity` 的 **Z 分量**，固定发散色标 `[-0.012,0.012]`，播放 10000 至 18000 步即可看到交替涡街。球体用法向 Z、位置 z=12 的 Slice 看 `speed`（0 至 0.045）。LES 案例还可查看 `nuT`（仅亚格子运动黏度，不含分子黏度）。
+
+单相 `system/lbmDict` 可选项如下。旧案例默认 MRT，不启用 LES 和吸收层，两相仍只用 MRT 或 BGK。
+
+| 项 | 可选值和约束 |
+| --- | --- |
+| `collision` | `MRT`、`BGK`、`Regularized`、`CentralMoment`、`Cumulant`（仅 D3Q27）；体内碰撞与 `inletBoundary regularized` 相互独立 |
+| `lesModel` | `none`、`Smagorinsky`、`DynamicSmagorinsky`、`WALE`。前两种 Smagorinsky 用 `Cs`（默认 0.16，动态模型为上限），WALE 用 `Cw`（默认 0.5），系数范围 (0,1] |
+| `wallDamping` | 默认 `none`；启用 LES 后可用 `vanDriest`，只对混合长度做近壁阻尼 |
+| `lateralBoundary` | 默认 `noSlip`，可选 `slip`、`farField`；覆盖 y、三维 z 外侧的填充壁层，不改内部障碍物。输入 walls 仍按下文固壁格式给出 |
+| `outletBoundary` | 默认 `pressure`；可选 `characteristic` 或 `convective`，后者用 `convectionSpeed`（默认 0.05，SI 为 m/s，换算到格子须在 (0,1]） |
+| `spongeCells` | 出口上游吸收层宽度，默认 0。启用时 `spongeStrength` 默认 0.05，范围 (0,1]。层内不应有障碍物；不能将吸收区当作未扰动尾流测量区 |
+| `forceStart` | 从指定时间起逐步统计升阻力、升力波动及涡脱落频率，未指定则不统计；须有障碍物和非零参考速度。SI 为秒。三维可用 `referenceArea` 指定投影面积（SI 为 m²），默认参考长度平方 |
+
+远场、吸收层和两种新出口都要求 `openBoundary velocityPressure;`，保留出口标量 fixedValue 作为参考值，新出口不强制定压。除对流出口外，这些选项要求均匀来流。低反射近似对正入射小扰动有效，不能保证所有流况无反射。算法和验证范围见 [LBM.md 第 17 节](LBM.md) 与 [ACCURACY.md 第 12 节](ACCURACY.md)。
 
 ### 导入三维模型
 

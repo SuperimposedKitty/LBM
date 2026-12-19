@@ -28,6 +28,8 @@ struct FoamCase {
     double inlet_ramp_steps = 0.0;
     ConvergenceConfig convergence{};
     std::vector<std::array<double, 3>> pressure_probes;
+    double reference_area = 0.0; // 三维力系数参考面积（格子单位）；0 沿用 L^2
+    int force_start = -1; // 非负时从该步开始逐步采样升阻力
 };
 
 struct FoamRunSummary {
@@ -39,6 +41,7 @@ struct FoamRunSummary {
     double pressure_min = 0, pressure_max = 0;
     double inlet_pressure_second_difference = 0; // 入口切向三点压力二阶差分最大值，不除以格距平方。
     std::size_t inlet_pressure_stencils = 0; // 0 表示没有可用入口三点组，不能据此声称没有振荡。
+    double drag_mean=0, lift_rms=0, strouhal=0;
 };
 
 FoamCase read_foam_case(const std::filesystem::path &path);
