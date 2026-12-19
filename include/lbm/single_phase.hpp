@@ -31,6 +31,7 @@ struct BoundaryDiagnostics {
     std::array<double, 3> wall_force{};
     std::array<double, 3> obstacle_force{};
     std::size_t interpolation_fallbacks = 0;
+    std::size_t surface_links = 0;
 };
 
 struct WallNode {

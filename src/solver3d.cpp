@@ -46,6 +46,7 @@ void Solver3D::initialize_shear_wave(double amplitude, int mode) {
     masked_flow_initialized_ = false;
     geometry_cells_.clear();
     wall_nodes_.clear();
+    wall_links_.clear();
     origin_={}; spacing_={1,1,1}; units_={}; boundary_diagnostics_={};
     std::fill(grid_.solid.begin(), grid_.solid.end(), std::uint8_t{0});
     for (int z = 0; z < grid_.nz; ++z) {
@@ -67,6 +68,7 @@ void Solver3D::initialize_lid_driven_cavity(double lid_velocity) {
     masked_flow_initialized_ = false;
     geometry_cells_.clear();
     wall_nodes_.clear();
+    wall_links_.clear();
     origin_={}; spacing_={1,1,1}; units_={}; boundary_diagnostics_={};
     for (int z = 0; z < grid_.nz; ++z) {
         for (int y = 0; y < grid_.ny; ++y) {
@@ -104,6 +106,7 @@ void Solver3D::initialize_masked_flow(
     geometry_cells_ = mask.cells();
     origin_={}; spacing_={1,1,1}; units_={}; boundary_diagnostics_={};
     wall_nodes_.assign(grid_.rho.size(),{});
+    wall_links_.clear();
     masked_flow_initialized_ = true;
     for (int z = 0; z < grid_.nz; ++z) {
         for (int y = 0; y < grid_.ny; ++y) {
@@ -334,6 +337,8 @@ void Solver3D::stream_lid_driven_cavity(double lid_velocity) {
 
 void Solver3D::stream_masked_flow() {
     const auto& lattice = lattice3d(config_.lattice_model);
+    // 稀疏表与迁移的遍历顺序相同，无需给每个体素分配 27 个距离。
+    auto link=wall_links_.begin();
     std::fill(grid_.f_next.begin(), grid_.f_next.end(), 0.0);
     boundary_diagnostics_ = {};
     for (int z = 0; z < grid_.nz; ++z) {
@@ -360,7 +365,12 @@ void Solver3D::stream_masked_flow() {
                             correction = 6*lattice.w[q]*grid_.rho[s]*(lattice.cx[q]*wall->velocity[0]+
                                 lattice.cy[q]*wall->velocity[1]+lattice.cz[q]*wall->velocity[2]);
                             const auto& here = wall_nodes_[s];
-                            if (config_.flow.interpolated_walls && here.distance_known &&
+                            if (config_.flow.interpolated_walls && link!=wall_links_.end() &&
+                                link->cell==s && link->direction==q) {
+                                fraction=link->fraction;
+                                ++link;
+                                ++boundary_diagnostics_.surface_links;
+                            } else if (config_.flow.interpolated_walls && here.distance_known &&
                                 wall->distance_known && here.distance>0 && wall->distance<=0)
                                 fraction = here.distance/(here.distance-wall->distance);
                         }
@@ -520,6 +530,7 @@ FoamSnapshot Solver3D::openfoam_snapshot() const {
     snapshot.two_dimensional = false;
     snapshot.two_phase = false;
     snapshot.origin=origin_; snapshot.spacing=spacing_; snapshot.units=units_;
+    snapshot.wall_links=wall_links_;
     snapshot.cells.resize(grid_.rho.size());
     for (std::size_t i = 0; i < snapshot.cells.size(); ++i) {
         auto& cell = snapshot.cells[i];
@@ -545,6 +556,22 @@ void Solver3D::initialize_fields(const FoamSnapshot& input) {
         input.two_phase != false || input.two_dimensional != false ||
         input.cells.size() != grid_.rho.size())
         throw std::invalid_argument("Imported fields do not match solver dimensions/model.");
+    const auto& lattice=lattice3d(config_.lattice_model);
+    std::size_t previous=0;
+    for (const auto& link:input.wall_links) {
+        const auto id=link.cell;
+        const int q=link.direction;
+        if (id>=input.cells.size() || input.cells[id].solid || q<=0 || q>=grid_.q ||
+            !(link.fraction>0 && link.fraction<=1) || id*grid_.q+q<=previous)
+            throw std::invalid_argument("Invalid or unordered surface link");
+        const int x=static_cast<int>(id%grid_.nx)+lattice.cx[q];
+        const int y=static_cast<int>((id/grid_.nx)%grid_.ny)+lattice.cy[q];
+        const int z=static_cast<int>(id/grid_.nx/grid_.ny)+lattice.cz[q];
+        if (is_outside(x,y,z) || !input.cells[grid_.scalar_index(x,y,z)].solid)
+            throw std::invalid_argument("Surface link does not end on a solid");
+        previous=id*grid_.q+q;
+    }
+    wall_links_=input.wall_links;
     geometry_cells_.resize(input.cells.size());
     origin_=input.origin; spacing_=input.spacing; units_=input.units; boundary_diagnostics_={};
     wall_nodes_.resize(input.cells.size());

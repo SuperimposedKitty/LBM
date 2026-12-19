@@ -13,6 +13,7 @@
 - D3Q19 三维体素障碍流
 - D3Q27 三维体素两相驱替
 - D3Q27 三维液滴撞击与铺展
+- STL/OBJ 导入、三维体素化和简化艇体绕流
 
 所有案例仅按输出间隔保存 OpenFOAM 网格与完整场时间序列，不再生成 SVG，统一写入项目根目录下的 `result` 文件夹。
 `result` 与 `src` 同级；程序使用编译期写入的绝对路径，因此从 VSCode 运行或直接双击 exe 都会输出到同一个位置。
@@ -40,7 +41,8 @@ cases/channel2d/
   system/lbmDict          格子、碰撞、松弛时间、两相及多孔参数
   system/controlDict     endTime、deltaT 和 writeInterval
   constant/lbmProperties 可选单相 SI 标定：密度、运动黏度、参考压强
-  constant/lbmGeometry   可选解析固体，供单相曲面插值反弹使用
+  constant/lbmGeometry   可选解析固体或外部三角面与坐标变换
+  constant/triSurface/   外部 STL/OBJ 模型
   constant/polyMesh/     points、faces、owner、neighbour、boundary
   0/U                   初始三分量速度及速度边界
   0/rho                 初始密度及密度边界，可用 0/p 替代
@@ -52,7 +54,7 @@ cases/channel2d/
 结果写到 `result/openfoam/channel2d/lbm.foam`，不会覆盖输入案例的 `0/` 和网格。重复求解仍覆盖同名结果。
 不同输入目录的末级名称应不同，否则它们对应相同结果目录。
 
-提供七个模板：
+提供八个模板：
 
 | 案例目录 | 模型 | 可修改内容 |
 | --- | --- | --- |
@@ -63,6 +65,7 @@ cases/channel2d/
 | `cases/closed3d` | D3Q19 三维封闭域 | 20³ 网格，正反向初始速度层；观察剪切流随时间衰减 |
 | `cases/colorWetting2d` | D2Q9 颜色梯度静滴 | 下壁接触角、表面张力、界面锐化 |
 | `cases/colorDisplacement3d` | D3Q27 颜色梯度驱替 | 纯 A 驱替纯 B，定速入口、定压出口和多孔区 |
+| `cases/hull3d` | D3Q19 单相艇体绕流 | STL/OBJ、尺寸、姿态、流速、曲面反弹 |
 
 运行 `lbm_blockMesh` 重建网格后，需运行一次 `lbm_setFields` 应用区域初值。例如：
 `channel2d` 把圆柱写入 `0/solid`，`closed3d` 把初始速度层写入 `0/U`。
@@ -77,6 +80,45 @@ cases/channel2d/
 将种子线放在圆柱上游、跨过通道高度。后期流场趋于稳定，时间动画变化较小；流线显示的是流动路径，
 不是随时间移动的粒子。`closed3d` 是有限初始扰动的衰减实验，不是持续驱动流；用切片显示 `vorticity` 更合适。
 `channel2d` 仍是格子单位案例，单独改变格点数不能视为网格收敛验证。SI 案例的等物理条件细化见下节；低雷诺数流动不保证出现交替脱落涡街。
+
+### 导入三维模型
+
+在项目根目录用 PowerShell 运行下面的命令。案例为固定艇体、来流沿 +X 的低雷诺数通道启动流。计算域为 64×24×24，艇长 28 格。首次运行复制输入，后续修改 `build/hull3d` 中的工作副本。
+
+```powershell
+$case = 'build/hull3d'
+if (!(Test-Path $case)) { Copy-Item cases/hull3d $case -Recurse }
+foreach ($tool in 'surfaceCheck','blockMesh','setFields','voxelMesh','checkMesh','solver') {
+    & ".\bin\lbm_$tool.exe" -case $case
+    if ($LASTEXITCODE) { throw "$tool failed" }
+}
+```
+
+替换模型时把封闭的 STL 或 OBJ 放进工作副本的 `constant/triSurface/`，在 `constant/lbmGeometry` 中保留文件头并修改：
+
+```text
+solids
+(
+    surface
+    {
+        file hull.obj;
+        scale 1;
+        rotate (0 0 0);
+        translate (24 12 11);
+    }
+);
+```
+
+先绕模型原点按 X、Y、Z 顺序旋转（度），再统一缩放和平移到网格坐标。模型单位是毫米而网格单位是米时用 `scale 0.001;`。例如模型长轴沿 +Y，要把 +Y 转为 +X，可用 `rotate (0 0 -90);`。文件名含空格需加双引号。改变艇长后也应更新 `system/lbmDict` 的 `referenceLength`，该值用于计算参考 Re 和力系数。
+
+- `lbm_surfaceCheck.exe 模型路径` 可直接检查原文件；`-case` 则报告变换后的包围盒。支持 ASCII/二进制 STL、OBJ 三角面与平面凸多边形。顶点必须闭合且相邻面绕序一致；复杂面建议先三角化。模型须完全位于计算域内，避开进出口及相邻单元。
+- `lbm_voxelMesh` 在已有网格与有效初始场上生成 `constant/polyMesh/lbmVoxelMesh`，不改写 `0/`。模型、网格、掩膜或格子类型变化后需重跑它；没有缓存时 `lbm_solver` 会在内存中计算，仍可直接使用原来的三步流程。改变网格尺寸后先恢复匹配的初始场。
+- `lbm_checkMesh` 校验网格和案例，报告流体数量、入口到出口的面连通性、交点比例和预计回退数。包围盒最短边不足 6 格会警告；薄翼、狭缝等细节仍要单独检查。仅改入口速度时可直接重跑 `lbm_solver`。
+- 单相 D3Q19/D3Q27 使用 `wallBoundary interpolated;` 启用格链与三角面的直接求交结果。`halfway` 可作对照。三维两相只使用固体体素，不启用 BFL。当前每个案例只接收一个表面文件，不能与解析几何混用。
+
+在 ParaView 打开 `result/openfoam/hull3d/lbm.foam`，勾选 `internalMesh`，取消 `Skip Zero Time`。添加 `Slice`，原点设为 (24 12.5 11)、法向 (0 1 0)，沿 Y 方向查看并隐藏原始体网格。选 `speed`，固定色标为 0 到 0.0082，播放时间序列。查看流线可在原始体网格上接 `Cell Data to Point Data` 和 `Stream Tracer`，矢量选 `U`，种子线从 (3 12 2) 到 (3 12 22)，在非零时刻查看。
+
+该案例没有自由远场、螺旋桨或湍流模型，不能用于预测真实航行阻力。模型限制和验证见 [LBM.md 第 16 节](LBM.md) 与 [ACCURACY.md 第 11 节](ACCURACY.md)。
 
 ### 颜色梯度两相案例
 

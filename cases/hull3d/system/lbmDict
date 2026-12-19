@@ -1,0 +1,17 @@
+FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object lbmDict;
+}
+model singlePhase;
+lattice D3Q19;
+collision MRT;
+tau 0.5333333333333333;
+openBoundary velocityPressure;
+wallBoundary interpolated;
+inletBoundary regularized;
+inletRampTime 720;
+maxMach 0.1;
+referenceLength 28;

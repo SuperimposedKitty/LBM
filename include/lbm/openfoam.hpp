@@ -22,6 +22,13 @@ struct FoamCell {
     double inlet_scale = 1.0;
 };
 
+// 仅存切穿导入表面的格链，按 (cell, direction) 排序。fraction 从流体格点起算。
+struct WallLink {
+    std::size_t cell;
+    int direction;
+    double fraction;
+};
+
 struct FoamSnapshot {
     int nx = 0, ny = 0, nz = 1;
     bool two_dimensional = true;
@@ -32,6 +39,7 @@ struct FoamSnapshot {
     std::array<double, 3> origin{0.0, 0.0, 0.0};
     std::array<double, 3> spacing{1.0, 1.0, 1.0};
     UnitScale units{};
+    std::vector<WallLink> wall_links;
 };
 
 // 文件导入与公开初始化接口共用校验，失败时不修改求解器状态。

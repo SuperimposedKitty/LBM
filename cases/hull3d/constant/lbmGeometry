@@ -1,0 +1,17 @@
+FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    object lbmGeometry;
+}
+solids
+(
+    surface
+    {
+        file hull.obj;
+        scale 1;
+        rotate (0 0 0);
+        translate (24 12 11);
+    }
+);

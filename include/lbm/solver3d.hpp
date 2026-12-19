@@ -55,6 +55,7 @@ private:
     std::vector<GeometryCell> geometry_cells_;
     bool masked_flow_initialized_ = false;
     std::vector<WallNode> wall_nodes_;
+    std::vector<WallLink> wall_links_;
     BoundaryDiagnostics boundary_diagnostics_{};
     std::array<double,3> origin_{}, spacing_{1,1,1};
     UnitScale units_{};

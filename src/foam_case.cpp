@@ -1,4 +1,5 @@
 #include "lbm/foam_case.hpp"
+#include "voxel_mesh.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -452,19 +453,43 @@ struct AnalyticSolid {
     }
 };
 
-std::vector<AnalyticSolid> read_geometry(const std::filesystem::path& path) {
+struct Geometry {
+    std::vector<AnalyticSolid> solids;
+    std::optional<detail::SurfaceInput> surface;
+};
+
+Geometry read_geometry(const std::filesystem::path& path) {
     const auto file=path/"constant"/"lbmGeometry";
     if (!std::filesystem::exists(file)) return {};
     auto dict=dictionary(file);
     known(dict,{"solids"});
     Cursor cursor(required(dict,"solids"));
     cursor.expect("(");
-    std::vector<AnalyticSolid> solids;
+    Geometry geometry;
     while (!cursor.take(")")) {
         AnalyticSolid shape;
         shape.type=cursor.get();
         auto d=Cursor(cursor.group("{","}")).dict();
-        if (shape.type=="box") {
+        if (shape.type=="surface") {
+            known(d,{"file","scale","rotate","translate"});
+            need(!geometry.surface,"Use a single closed STL/OBJ surface file");
+            auto& input=geometry.surface.emplace();
+            const std::filesystem::path name=word(d,"file");
+            need(!name.empty() && name==name.filename() && name!="." && name!="..",
+                 "Surface file must name a file under constant/triSurface");
+            input.file=path/"constant"/"triSurface"/name;
+            input.scale=number(d,"scale",1);
+            auto vector_option=[&](const char* key) {
+                if (!d.count(key)) return Vec{};
+                Cursor option(d.at(key));
+                const auto v=option.vec();
+                need(option.i==option.t.size(),std::string("Invalid ")+key);
+                return v;
+            };
+            input.rotate=vector_option("rotate");
+            input.translate=vector_option("translate");
+            continue;
+        } else if (shape.type=="box") {
             known(d,{"min","max"});
             Cursor a(required(d,"min")),b(required(d,"max"));
             shape.lo=a.vec(); shape.hi=b.vec();
@@ -486,10 +511,11 @@ std::vector<AnalyticSolid> read_geometry(const std::filesystem::path& path) {
                 for (auto& v:shape.axis) v/=norm;
             }
         }
-        solids.push_back(shape);
+        geometry.solids.push_back(shape);
     }
     need(cursor.i==cursor.t.size(),"Extra geometry tokens");
-    return solids;
+    need(!geometry.surface || geometry.solids.empty(),"Do not mix surface and analytic solids");
+    return geometry;
 }
 
 void configure(FoamCase &c, const std::filesystem::path &path) {
@@ -639,7 +665,7 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
 }
 } // namespace
 
-FoamCase read_foam_case(const std::filesystem::path &path) {
+static FoamCase load_case(const std::filesystem::path &path, bool regenerate) {
     FoamCase c;
     configure(c, path);
     const auto mesh = mesh_read(path);
@@ -766,8 +792,17 @@ FoamCase read_foam_case(const std::filesystem::path &path) {
                          [](const FoamCell &cell) { return !cell.solid; }),
              "solid field leaves no fluid cells");
     }
-    const auto geometry=read_geometry(path);
-    need(!c.single.flow.interpolated_walls || !geometry.empty(),
+    const auto input=read_geometry(path);
+    const auto& geometry=input.solids;
+    std::optional<detail::TriangleSurface> surface;
+    const auto cache=path/"constant"/"polyMesh"/"lbmVoxelMesh";
+    need(!regenerate || input.surface.has_value(),"lbm_voxelMesh requires a surface in constant/lbmGeometry");
+    if (input.surface) {
+        surface.emplace(*input.surface);
+        detail::map_surface(c,*surface,cache,regenerate,open);
+        if (c.reference_length==0) c.reference_length=surface->maximum()[0]-surface->minimum()[0];
+    }
+    need(!c.single.flow.interpolated_walls || !geometry.empty() || surface,
          "Interpolated walls require constant/lbmGeometry");
     for (std::size_t id=0; id<s.cells.size() && !geometry.empty(); ++id) {
         Vec point{s.origin[0]+(id%s.nx)*s.spacing[0],
@@ -900,8 +935,28 @@ FoamCase read_foam_case(const std::filesystem::path &path) {
     c.two.rho_high = c.two3d.rho_high = inlet_rho * inlet_alpha;
     c.two.rho_low = c.two3d.rho_low = open ? inlet_rho * (1 - inlet_alpha) : 0.02;
     sample_pressure_probes(c.initial,c.pressure_probes);
+    if (regenerate) {
+        detail::report_mesh(c);
+        detail::save_voxels(c,*surface,cache);
+        std::cout << "Wrote " << cache << '\n';
+    }
     return c;
 }
+
+FoamCase read_foam_case(const std::filesystem::path& path) { return load_case(path,false); }
+
+void check_surface_file(const std::filesystem::path& path) {
+    detail::report_surface(detail::TriangleSurface({path}));
+}
+
+void check_surface_case(const std::filesystem::path& path) {
+    const auto geometry=read_geometry(path);
+    need(geometry.surface.has_value(),"Expected a surface in constant/lbmGeometry");
+    detail::report_surface(detail::TriangleSurface(*geometry.surface));
+}
+
+void voxel_mesh_case(const std::filesystem::path& path) { load_case(path,true); }
+void check_mesh_case(const std::filesystem::path& path) { detail::report_mesh(read_foam_case(path)); }
 
 namespace {
 struct FieldReport {
@@ -1133,6 +1188,7 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
                               << " Cl_ref=" << d.boundary.obstacle_force[1]/scale;
                 }
                 std::cout << " interpolationFallbacks=" << d.boundary.interpolation_fallbacks;
+                if (d.boundary.surface_links) std::cout << " surfaceLinks=" << d.boundary.surface_links;
                 std::cout << " pRange=[" << summary.pressure_min << ',' << summary.pressure_max << ']'
                           << " inletD2p=" << summary.inlet_pressure_second_difference
                           << " inletStencils=" << summary.inlet_pressure_stencils;
@@ -1514,6 +1570,12 @@ void refine_foam_case(const std::filesystem::path& source,
     for (const auto* file:{"lbmProperties","lbmGeometry"})
         if (std::filesystem::exists(source/"constant"/file))
             std::filesystem::copy_file(source/"constant"/file,target/"constant"/file);
+    const auto geometry=read_geometry(source);
+    if (geometry.surface) {
+        const auto& file=geometry.surface->file;
+        std::filesystem::create_directories(target/"constant"/"triSurface");
+        std::filesystem::copy_file(file,target/"constant"/"triSurface"/file.filename());
+    }
     write_dictionary("blockMeshDict",mesh); write_dictionary("controlDict",control);
     write_dictionary("lbmDict",config);
     std::cout << "Refined SI template: " << target << "; dx/" << factor << ", deltaT/"

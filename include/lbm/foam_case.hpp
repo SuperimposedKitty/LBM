@@ -43,6 +43,10 @@ struct FoamRunSummary {
 
 FoamCase read_foam_case(const std::filesystem::path &path);
 void block_mesh_case(const std::filesystem::path &path);
+void check_surface_case(const std::filesystem::path& path);
+void check_surface_file(const std::filesystem::path& path);
+void voxel_mesh_case(const std::filesystem::path& path);
+void check_mesh_case(const std::filesystem::path& path);
 void set_fields_case(const std::filesystem::path &path);
 void solve_foam_case(const std::filesystem::path &path);
 FoamRunSummary run_foam_case(const FoamCase& simulation, const char* output_case);
