@@ -63,11 +63,13 @@ void report(double mlups,double memory,const lbm::FoamSnapshot& s) {
               << " signature=" << signature << '\n';
 }
 
-void benchmark(const std::string& name,int steps,int threads) {
+void benchmark(const std::string& name,int steps,int threads,lbm::CpuKernel kernel) {
+    kernel=lbm::resolve_cpu_kernel(kernel);
     std::cout << "case=" << name << " steps=" << steps << " threads=" << threads
-              << " openmp=" << lbm::openmp_enabled();
+              << " openmp=" << lbm::openmp_enabled() << " cpuKernel=" << lbm::cpu_kernel_name(kernel);
     if (name=="d2") {
         lbm::SolverConfig config;
+        config.cpu_kernel=kernel;
         config.threads=threads;
         lbm::Solver solver(384,192,config);
         solver.initialize_shear_wave(.03,2);
@@ -76,6 +78,7 @@ void benchmark(const std::string& name,int steps,int threads) {
         report(rate,memory,solver.openfoam_snapshot());
     } else if (name=="mrt" || name=="les" || name=="dynamic") {
         lbm::Solver3DConfig config;
+        config.cpu_kernel=kernel;
         config.threads=threads;
         const bool periodic=name=="mrt";
         if (!periodic) {
@@ -95,6 +98,7 @@ void benchmark(const std::string& name,int steps,int threads) {
         report(rate,memory,solver.openfoam_snapshot());
     } else if (name=="color" || name=="shan") {
         lbm::TwoPhaseConfig3D config;
+        config.cpu_kernel=kernel;
         config.threads=threads;
         if (name=="color") config.phase_model=lbm::TwoPhaseModel::ColorGradient;
         lbm::TwoPhaseSolver3D solver(40,32,28,config);
@@ -111,15 +115,16 @@ void benchmark(const std::string& name,int steps,int threads) {
 
 int main(int argc,char** argv) {
     try {
-        if (argc!=3 && argc!=4)
-            throw std::invalid_argument("Usage: lbm_benchmark d2|mrt|les|dynamic|color|shan steps [threads]");
+        if (argc<3 || argc>5)
+            throw std::invalid_argument("Usage: lbm_benchmark d2|mrt|les|dynamic|color|shan steps [threads [auto|scalar|avx2]]");
         const auto positive=[](const std::string& arg) {
             std::size_t used=0;
             const int n=std::stoi(arg,&used);
             if (n<1 || used!=arg.size()) throw std::invalid_argument("Expected a positive integer");
             return n;
         };
-        benchmark(argv[1],positive(argv[2]),argc==4?positive(argv[3]):1);
+        benchmark(argv[1],positive(argv[2]),argc>=4?positive(argv[3]):1,
+                  argc==5?lbm::parse_cpu_kernel(argv[4]):lbm::CpuKernel::Auto);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

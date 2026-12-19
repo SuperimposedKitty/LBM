@@ -72,6 +72,20 @@ target_include_directories(lbm
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+option(LBM_ENABLE_AVX2 "Build the runtime-dispatched x86-64 AVX2 collision kernel" ON)
+if(LBM_ENABLE_AVX2 AND ((MSVC AND MSVC_CXX_ARCHITECTURE_ID STREQUAL "x64") OR
+   (NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND
+    CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND NOT CMAKE_OSX_ARCHITECTURES)))
+    # 仅向量内核使用扩展指令，探测 CPU 和标量回退的代码仍按通用指令集编译。
+    target_sources(lbm PRIVATE src/collision_avx2.cpp)
+    target_compile_definitions(lbm PRIVATE LBM_AVX2)
+    if(MSVC)
+        set_source_files_properties(src/collision_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:precise")
+    else()
+        set_source_files_properties(src/collision_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-ffp-contract=off")
+    endif()
+endif()
+
 option(LBM_ENABLE_OPENMP "Enable CPU parallel kernels when OpenMP is available" ON)
 if(LBM_ENABLE_OPENMP)
     find_package(OpenMP QUIET COMPONENTS CXX)

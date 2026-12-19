@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lbm/openfoam.hpp"
+#include "lbm/parallel.hpp"
 #include "lbm/two_phase_diagnostics.hpp"
 #include "lbm/two_phase_model.hpp"
 
@@ -52,6 +53,7 @@ struct TwoPhaseConfig {
     OpenBoundaryModel open_boundary = OpenBoundaryModel::Legacy;
     double outlet_density = 1.0;
     int threads = 1;
+    CpuKernel cpu_kernel = CpuKernel::Auto;
 };
 
 struct TwoPhaseDiagnostics {

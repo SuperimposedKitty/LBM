@@ -50,6 +50,46 @@ struct ColorGrid {
 void perturb_color(const Lattice3DDescriptor& l, double* total, const PhaseVector& normal,
                    double tension_delta, double shear_rate, double bulk_rate);
 
+// 单格与向量碰撞共用表面张力扰动、纯相保护和非负拆分。
+template<class Config>
+bool finish_color(const Config& c, const Lattice3DDescriptor& l, const PhaseCell& cell,
+                  const PhaseVector& gradient, double* total, double* fa, double* fb) {
+    const double alpha = cell.a / (cell.a + cell.b);
+    const double tau = alpha * c.tau_a + (1 - alpha) * c.tau_b;
+    const double norm = std::sqrt(gradient[0]*gradient[0] + gradient[1]*gradient[1] +
+                                  gradient[2]*gradient[2]);
+    PhaseVector n{};
+    if (norm > 1.e-12) {
+        for (int k = 0; k < 3; ++k) n[k] = gradient[k] / norm;
+        const double bulk = c.collision_model == CollisionModel::MRT ? c.mrt.bulk : 1 / tau;
+        perturb_color(l, total, n, 0.5 * c.surface_tension * norm, 1 / tau, bulk);
+    }
+
+    // 用静止平衡权重沿界面法向分离组分。即使梯度为零也须拆分混合物。
+    const double strength = c.recoloring_strength * alpha * cell.b;
+    bool limited = false;
+    // 严格纯相不按舍入残差生成另一组分。
+    if (cell.a == 0 || cell.b == 0) {
+        for (int q = 0; q < l.q; ++q) {
+            if (total[q] < 0 || !std::isfinite(total[q]))
+                throw std::runtime_error("Invalid color-gradient mixture population in pure phase.");
+            fa[q] = cell.a == 0 ? 0 : total[q];
+            fb[q] = cell.b == 0 ? 0 : total[q];
+        }
+        return false;
+    }
+    const bool valid = split_mixture(l.q, total, fa, fb, cell.a, [&](int q, double f) {
+        const double x = l.cx[q], y = l.cy[q], z = l.cz[q];
+        const double cosine = q ? (x*n[0] + y*n[1] + z*n[2]) / std::sqrt(x*x+y*y+z*z) : 0;
+        const double red = alpha * f + strength * l.w[q] * cosine;
+        limited |= red < 0 || red > f;
+        return red;
+    });
+    if (!valid) throw std::runtime_error("Invalid color-gradient mixture population; "
+                                         "check velocity, forcing and surfaceTension.");
+    return limited;
+}
+
 template<class Config>
 bool collide_color(const Config& c, const Lattice3DDescriptor& l, const PhaseCell& cell,
                    const PhaseVector& gradient, double* fa, double* fb) {
@@ -72,38 +112,7 @@ bool collide_color(const Config& c, const Lattice3DDescriptor& l, const PhaseCel
             c.collision_model, c.mrt, guo_source3d(c.lattice_model, u[0], u[1], u[2], fx, fy, fz));
     }
 
-    const double norm = std::sqrt(gradient[0]*gradient[0] + gradient[1]*gradient[1] +
-                                  gradient[2]*gradient[2]);
-    PhaseVector n{};
-    if (norm > 1.e-12) {
-        for (int k = 0; k < 3; ++k) n[k] = gradient[k] / norm;
-        const double bulk = c.collision_model == CollisionModel::MRT ? c.mrt.bulk : 1 / tau;
-        perturb_color(l, total.data(), n, 0.5 * c.surface_tension * norm, 1 / tau, bulk);
-    }
-
-    // 用静止平衡权重沿界面法向分离组分。即使梯度为零也须拆分混合物。
-    const double strength = c.recoloring_strength * alpha * cell.b;
-    bool limited = false;
-    // 严格纯相不按舍入残差生成另一组分。
-    if (cell.a == 0 || cell.b == 0) {
-        for (int q = 0; q < l.q; ++q) {
-            if (total[q] < 0 || !std::isfinite(total[q]))
-                throw std::runtime_error("Invalid color-gradient mixture population in pure phase.");
-            fa[q] = cell.a == 0 ? 0 : total[q];
-            fb[q] = cell.b == 0 ? 0 : total[q];
-        }
-        return false;
-    }
-    const bool valid = split_mixture(l.q, total.data(), fa, fb, cell.a, [&](int q, double f) {
-        const double x = l.cx[q], y = l.cy[q], z = l.cz[q];
-        const double cosine = q ? (x*n[0] + y*n[1] + z*n[2]) / std::sqrt(x*x+y*y+z*z) : 0;
-        const double red = alpha * f + strength * l.w[q] * cosine;
-        limited |= red < 0 || red > f;
-        return red;
-    });
-    if (!valid) throw std::runtime_error("Invalid color-gradient mixture population; "
-                                         "check velocity, forcing and surfaceTension.");
-    return limited;
+    return finish_color(c,l,cell,gradient,total.data(),fa,fb);
 }
 
 } // namespace lbm::detail

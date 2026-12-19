@@ -41,7 +41,9 @@ template<class S> void single(const S& a,const S& b) {
 void periodic(int threads) {
     SolverConfig c;
     c.flow.acceleration[0]=1.e-6;
+    c.cpu_kernel=CpuKernel::Scalar;
     Solver a(31,19,c);
+    c.cpu_kernel=CpuKernel::Auto;
     c.threads=threads;
     Solver b(31,19,c);
     for (auto* s:{&a,&b}) s->initialize_shear_wave(.02,1);
@@ -60,7 +62,9 @@ void periodic(int threads) {
     for (auto lattice:{Lattice3DModel::D3Q19,Lattice3DModel::D3Q27}) {
         Solver3DConfig d;
         d.lattice_model=lattice;
+        d.cpu_kernel=CpuKernel::Scalar;
         Solver3D x(17,15,9,d);
+        d.cpu_kernel=CpuKernel::Auto;
         d.threads=threads;
         Solver3D y(17,15,9,d);
         x.grid();
@@ -82,7 +86,9 @@ void single_boundaries(int threads) {
     c.flow.sponge_cells=3;
     c.flow.les=LesModel::DynamicSmagorinsky;
     c.flow.wall_damping=true;
+    c.cpu_kernel=CpuKernel::Scalar;
     Solver a(32,18,c);
+    c.cpu_kernel=CpuKernel::Auto;
     c.threads=threads;
     Solver b(32,18,c);
     FoamSnapshot f;
@@ -108,7 +114,9 @@ void single_boundaries(int threads) {
     d.lattice_model=Lattice3DModel::D3Q27;
     d.collision_model=CollisionModel::Cumulant;
     d.flow.les=LesModel::WALE;
+    d.cpu_kernel=CpuKernel::Scalar;
     Solver3D x(23,13,11,d);
+    d.cpu_kernel=CpuKernel::Auto;
     d.threads=threads;
     Solver3D y(23,13,11,d);
     x.grid();
@@ -139,7 +147,9 @@ void interpolated_obstacle(int threads) {
     d.lattice_model=Lattice3DModel::D3Q19;
     d.flow.interpolated_walls=true;
     d.flow.open_boundary=OpenBoundaryModel::VelocityPressure;
+    d.cpu_kernel=CpuKernel::Scalar;
     Solver3D a(f.nx,f.ny,f.nz,d);
+    d.cpu_kernel=CpuKernel::Auto;
     d.threads=threads;
     Solver3D b(f.nx,f.ny,f.nz,d);
     for (auto* s:{&a,&b}) {
@@ -152,12 +162,86 @@ void interpolated_obstacle(int threads) {
     single(a,b);
 }
 
+// 初始静止流体经一次顶盖反弹，仅最上层流体获得 U_lid/3 的水平速度。
+void cavity_first_step(int threads) {
+    constexpr double lid=.03;
+    const auto check_lid=[lid](const FoamSnapshot& f) {
+        for (std::size_t i=0;i<f.cells.size();++i) {
+            const auto& c=f.cells[i];
+            if (c.solid) continue;
+            const bool top=(i/f.nx)%f.ny==static_cast<std::size_t>(f.ny-2);
+            check(std::abs(c.rho-1)<1.e-13 && std::abs(c.velocity[0]-(top?lid/3:0))<1.e-13 &&
+                  std::abs(c.velocity[1])+std::abs(c.velocity[2])<1.e-13,"Invalid moving wall bounce-back");
+        }
+    };
+    SolverConfig c;
+    c.threads=threads;
+    Solver a(13,8,c);
+    a.initialize_lid_driven_cavity(lid);
+    a.step_lid_driven_cavity(lid);
+    check_lid(a.openfoam_snapshot());
+    for (auto lattice:{Lattice3DModel::D3Q19,Lattice3DModel::D3Q27}) {
+        Solver3DConfig d;
+        d.lattice_model=lattice;
+        d.threads=threads;
+        Solver3D b(13,8,7,d);
+        b.initialize_lid_driven_cavity(lid);
+        b.step_lid_driven_cavity(lid);
+        check_lid(b.openfoam_snapshot());
+    }
+}
+
+// 短行、刚好四格和跨周期的尾块，逐方向与原标量碰撞对照。
+void vector_tails() {
+    for (auto model:{CollisionModel::MRT,CollisionModel::BGK,CollisionModel::Regularized,
+                     CollisionModel::CentralMoment,CollisionModel::Cumulant}) {
+        for (int width:{3,4,5,6,7,8,9}) {
+            if (model!=CollisionModel::Cumulant) {
+                SolverConfig c;
+                c.collision_model=model;
+                c.flow.force_density={2.e-6,-1.e-6,0};
+                c.tau=.61;
+                c.cpu_kernel=CpuKernel::Scalar;
+                Solver a(width,11,c);
+                c.cpu_kernel=CpuKernel::Auto;
+                Solver b(width,11,c);
+                for (auto* solver:{&a,&b}) {
+                    solver->initialize_shear_wave(.02,1);
+                    solver->run(5);
+                }
+                single(a,b);
+            }
+            for (auto lattice:{Lattice3DModel::D3Q19,Lattice3DModel::D3Q27}) {
+                if (model==CollisionModel::Cumulant && lattice!=Lattice3DModel::D3Q27) continue;
+                Solver3DConfig c;
+                c.lattice_model=lattice;
+                c.collision_model=model;
+                c.tau=.59;
+                c.flow.acceleration={1.e-6,-2.e-6,3.e-6};
+                c.flow.les=LesModel::Smagorinsky;
+                c.cpu_kernel=CpuKernel::Scalar;
+                Solver3D a(width,9,6,c);
+                c.cpu_kernel=avx2_available()?CpuKernel::AVX2:CpuKernel::Auto;
+                Solver3D b(width,9,6,c);
+                for (auto* solver:{&a,&b}) {
+                    solver->initialize_shear_wave(.02,1);
+                    solver->run(5);
+                }
+                single(a,b);
+            }
+        }
+    }
+}
+
 void phases(int threads) {
     for (auto model:{TwoPhaseModel::ShanChen,TwoPhaseModel::ColorGradient}) {
         TwoPhaseConfig c;
+        c.tau_a=.91; c.tau_b=1.07;
         c.phase_model=model;
         c.recoloring_strength=.3;
+        c.cpu_kernel=CpuKernel::Scalar;
         TwoPhaseSolver a(52,22,c);
+        c.cpu_kernel=CpuKernel::Auto;
         c.threads=threads;
         TwoPhaseSolver b(52,22,c);
         for (auto* s:{&a,&b}) {
@@ -168,8 +252,11 @@ void phases(int threads) {
         check(a.diagnostics().phase.limited_cells==b.diagnostics().phase.limited_cells,"Limiter mismatch");
 
         TwoPhaseConfig3D d;
+        d.tau_a=.93; d.tau_b=1.05;
         d.phase_model=model;
+        d.cpu_kernel=CpuKernel::Scalar;
         TwoPhaseSolver3D x(20,18,16,d);
+        d.cpu_kernel=CpuKernel::Auto;
         d.threads=threads;
         TwoPhaseSolver3D y(20,18,16,d);
         for (auto* s:{&x,&y}) {
@@ -194,11 +281,17 @@ int main() {
             rejects([&]{Solver invalid(6,6,c);});
         }
         const int threads=openmp_enabled()?4:1;
+        check(resolve_cpu_kernel(CpuKernel::Auto)==(avx2_available()?CpuKernel::AVX2:CpuKernel::Scalar),
+              "Wrong automatic CPU kernel");
+        if (!avx2_available()) rejects([]{resolve_cpu_kernel(CpuKernel::AVX2);});
+        rejects([]{parse_cpu_kernel("invalid");});
+        vector_tails();
+        cavity_first_step(threads);
         periodic(threads);
         single_boundaries(threads);
         interpolated_obstacle(threads);
         phases(threads);
-        std::cout << "Exact single/two-phase field comparisons passed, threads=" << threads << '\n';
+        std::cout << "Exact single/two-phase field comparisons passed, threads=" << threads << " kernel=" << cpu_kernel_name(CpuKernel::Auto) << '\n';
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

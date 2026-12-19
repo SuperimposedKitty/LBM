@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lbm/openfoam.hpp"
+#include "lbm/parallel.hpp"
 
 #include "lbm/collision3d.hpp"
 #include "lbm/geometry_mask3d.hpp"
@@ -20,6 +21,7 @@ struct Solver3DConfig {
     MrtRelaxationRates3D mrt{};
     SinglePhaseOptions flow{};
     int threads = 1;
+    CpuKernel cpu_kernel = CpuKernel::Auto;
 };
 
 struct Diagnostics3D {
@@ -70,8 +72,7 @@ private:
     UnitScale units_{};
 
     void set_equilibrium_cell(int x, int y, int z, double rho, double ux, double uy, double uz);
-    void collide(bool fluid_only);
-    void stream_lid_driven_cavity(double lid_velocity);
+    void collide(detail::StreamMode mode,double lid_velocity=0);
     void stream_masked_flow(double inlet_velocity);
     void apply_masked_boundaries(double inlet_velocity);
     void compute_macroscopic(bool fluid_only, double lid_velocity = 0.0);

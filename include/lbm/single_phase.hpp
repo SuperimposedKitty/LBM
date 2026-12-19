@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace lbm {
@@ -60,6 +61,9 @@ struct WallNode {
 };
 
 namespace detail {
+// 周期流、方腔可直接写下一时间层；掩膜边界需要保留完整碰撞态。
+enum class StreamMode { Periodic, Cavity, Masked };
+
 struct LesWorkspace {
     std::vector<std::array<std::array<double,3>,3>> strain;
     std::vector<double> magnitude;
@@ -119,12 +123,14 @@ inline const Lattice3DDescriptor& flow_lattice2d() {
 // 使用原始动量而非 rho*u，避免重复加入 Guo 半步力修正。
 template <class Population>
 void regularize_boundary(Population& f, const Lattice3DDescriptor& l) {
-    double rho=0;
-    std::array<double,3> j{};
-    std::array<std::array<double,3>,3> second{};
+    using T=std::decay_t<decltype(f[0])>;
+    using std::isfinite;
+    T rho=0;
+    std::array<T,3> j{};
+    std::array<std::array<T,3>,3> second{};
     const int dimensions=l.q==D2Q9::q?2:3;
     for (int q=0; q<l.q; ++q) {
-        if (!std::isfinite(f[q])) throw std::runtime_error("Non-finite population during regularization.");
+        if (!isfinite(f[q])) throw std::runtime_error("Non-finite population during regularization.");
         const std::array<int,3> c{l.cx[q],l.cy[q],l.cz[q]};
         rho+=f[q];
         for (int a=0; a<dimensions; ++a) {
@@ -132,11 +138,11 @@ void regularize_boundary(Population& f, const Lattice3DDescriptor& l) {
             for (int b=0; b<dimensions; ++b) second[a][b]+=c[a]*c[b]*f[q];
         }
     }
-    if (!(rho>0) || !std::isfinite(rho)) throw std::runtime_error("Invalid density during regularization.");
+    if (!(rho>0) || !isfinite(rho)) throw std::runtime_error("Invalid density during regularization.");
     for (int a=0; a<dimensions; ++a) second[a][a]-=rho/3;
     for (int q=0; q<l.q; ++q) {
         const std::array<int,3> c{l.cx[q],l.cy[q],l.cz[q]};
-        double value=rho;
+        T value=rho;
         for (int a=0; a<dimensions; ++a) {
             value+=3*c[a]*j[a];
             for (int b=0; b<dimensions; ++b)

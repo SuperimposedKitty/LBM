@@ -110,11 +110,10 @@ bool split_populations(int count, double* fa, double* fb, double a, Candidate ca
 }
 
 // 尖锐纯相界面在过松弛时可能产生负组分。只修正异常格点，不给纯相添加底密度。
-template<class Population>
-bool limit_populations(int count, Population& fa, Population& fb, double a) {
+inline bool limit_populations(int count, double* fa, double* fb, double a) {
     for (int q = 0; q < count; ++q)
         if (fa[q] < 0 || fb[q] < 0)
-            return split_populations(count, fa.data(), fb.data(), a,
+            return split_populations(count, fa, fb, a,
                                      [&](int i, double) { return fa[i]; });
     return false;
 }

@@ -1,5 +1,6 @@
 #include "lbm/collision.hpp"
 #include "advanced_collision.hpp"
+#include "collision_moments.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -50,43 +51,11 @@ D2Q9Population equilibrium_population(double rho, double ux, double uy) {
 }
 
 D2Q9Population population_to_moments(const D2Q9Population& f) {
-    // Lallemand-Luo 正交矩基，方向顺序与 D2Q9::cx/cy 完全一致。
-    return {
-        f[0] + f[1] + f[2] + f[3] + f[4] + f[5] + f[6] + f[7] + f[8],
-        -4.0 * f[0] - f[1] - f[2] - f[3] - f[4] +
-            2.0 * (f[5] + f[6] + f[7] + f[8]),
-        4.0 * f[0] - 2.0 * (f[1] + f[2] + f[3] + f[4]) +
-            f[5] + f[6] + f[7] + f[8],
-        f[1] - f[3] + f[5] - f[6] - f[7] + f[8],
-        -2.0 * f[1] + 2.0 * f[3] + f[5] - f[6] - f[7] + f[8],
-        f[2] - f[4] + f[5] + f[6] - f[7] - f[8],
-        -2.0 * f[2] + 2.0 * f[4] + f[5] + f[6] - f[7] - f[8],
-        f[1] - f[2] + f[3] - f[4],
-        f[5] - f[6] + f[7] - f[8],
-    };
+    return moments::to_moments(f);
 }
 
 D2Q9Population moments_to_population(const D2Q9Population& m) {
-    constexpr double one_over_36 = 1.0 / 36.0;
-    return {
-        (4.0 * m[0] - 4.0 * m[1] + 4.0 * m[2]) * one_over_36,
-        (4.0 * m[0] - m[1] - 2.0 * m[2] + 6.0 * m[3] - 6.0 * m[4] +
-         9.0 * m[7]) * one_over_36,
-        (4.0 * m[0] - m[1] - 2.0 * m[2] + 6.0 * m[5] - 6.0 * m[6] -
-         9.0 * m[7]) * one_over_36,
-        (4.0 * m[0] - m[1] - 2.0 * m[2] - 6.0 * m[3] + 6.0 * m[4] +
-         9.0 * m[7]) * one_over_36,
-        (4.0 * m[0] - m[1] - 2.0 * m[2] - 6.0 * m[5] + 6.0 * m[6] -
-         9.0 * m[7]) * one_over_36,
-        (4.0 * m[0] + 2.0 * m[1] + m[2] + 6.0 * m[3] + 3.0 * m[4] +
-         6.0 * m[5] + 3.0 * m[6] + 9.0 * m[8]) * one_over_36,
-        (4.0 * m[0] + 2.0 * m[1] + m[2] - 6.0 * m[3] - 3.0 * m[4] +
-         6.0 * m[5] + 3.0 * m[6] - 9.0 * m[8]) * one_over_36,
-        (4.0 * m[0] + 2.0 * m[1] + m[2] - 6.0 * m[3] - 3.0 * m[4] -
-         6.0 * m[5] - 3.0 * m[6] + 9.0 * m[8]) * one_over_36,
-        (4.0 * m[0] + 2.0 * m[1] + m[2] + 6.0 * m[3] + 3.0 * m[4] -
-         6.0 * m[5] - 3.0 * m[6] - 9.0 * m[8]) * one_over_36,
-    };
+    return moments::from_moments(m);
 }
 
 D2Q9Population guo_source(double ux, double uy, double fx, double fy) {

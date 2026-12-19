@@ -147,9 +147,10 @@ void input() {
     content<<in.rdbuf(); in.close();
     check(c.single3d.threads==1,"Default case should use the serial path");
     const int threads=openmp_enabled()?4:1;
-    std::ofstream(file)<<content.str()<<"\nthreads "<<threads<<";\n";
+    std::ofstream(file)<<content.str()<<"\nthreads "<<threads<<";\ncpuKernel scalar;\n";
     const auto parallel=read_foam_case(root);
     check(parallel.single3d.threads==threads,"Thread count lost in case input");
+    check(parallel.single3d.cpu_kernel==CpuKernel::Scalar,"cpuKernel lost in case input");
     Solver3D a(f.nx,f.ny,f.nz,c.single3d),b(f.nx,f.ny,f.nz,parallel.single3d);
     for (auto* solver:{&a,&b}) {
         solver->initialize_fields(f);
@@ -158,7 +159,8 @@ void input() {
     check(a.grid().f==b.grid().f && a.boundary_diagnostics().wall_force==b.boundary_diagnostics().wall_force,
           "Parallel channel momentum exchange differs");
     for (const auto* invalid:{"wallDamping vanDriest;","lateralBoundary slip;","openBoundary velocityPressure;",
-                              "wallSampleLayer 9;","wallSampleLayer 0;","threads 1.5;","threads 257;","threads 0;"}) {
+                              "wallSampleLayer 9;","wallSampleLayer 0;","threads 1.5;","threads 257;","threads 0;",
+                              "cpuKernel bad;"}) {
         std::ofstream(file)<<content.str()<<'\n'<<invalid<<'\n';
         rejects([&]{read_foam_case(root);});
     }

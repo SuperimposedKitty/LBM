@@ -1,5 +1,6 @@
 #include "lbm/two_phase_solver3d.hpp"
 #include "parallel.hpp"
+#include "collision_avx2.hpp"
 #include "two_phase_common.hpp"
 #include "color_gradient.hpp"
 
@@ -44,6 +45,7 @@ TwoPhaseSolver3D::TwoPhaseSolver3D(
             "Two-phase 3D grid dimensions must all be greater than 4.");
     }
     detail::validate_threads(config_.threads);
+    config_.cpu_kernel=resolve_cpu_kernel(config_.cpu_kernel);
     detail::validate_phase_model(config_);
     detail::validate_collision_parameters3d(
         config_.collision_model, config_.tau_a, config_.mrt);
@@ -658,6 +660,10 @@ void TwoPhaseSolver3D::collide(bool open) {
     const detail::ColorGrid colors{nx_, ny_, nz_, rho_a_, rho_b_, solid_, geometry_cells_,
                                    open, config_.contact_angle_degrees * pi / 180.0};
     const auto& lattice = lattice3d(config_.lattice_model);
+    const auto phase_cell=[&](std::size_t i) {
+        return detail::PhaseCell{rho_a_[i], rho_b_[i], {velocity_[0][i], velocity_[1][i], velocity_[2][i]},
+            {force_a_[0][i], force_a_[1][i], force_a_[2][i]}, {force_b_[0][i], force_b_[1][i], force_b_[2][i]}};
+    };
     limited_by_plane_.resize(nz_);
     detail::parallel_for(nz_,config_.threads,[&](int z) {
         std::size_t limited=0;
@@ -667,8 +673,16 @@ void TwoPhaseSolver3D::collide(bool open) {
                 if (solid_[s]) {
                     continue;
                 }
-                const detail::PhaseCell cell{rho_a_[s], rho_b_[s], {velocity_[0][s], velocity_[1][s], velocity_[2][s]},
-                    {force_a_[0][s], force_a_[1][s], force_a_[2][s]}, {force_b_[0][s], force_b_[1][s], force_b_[2][s]}};
+#ifdef LBM_AVX2
+                if (config_.cpu_kernel==CpuKernel::AVX2 && nx_-x>=4 && detail::fluid_block(&solid_[s])) {
+                    const detail::PhaseCell cells[]{phase_cell(s),phase_cell(s+1),phase_cell(s+2),phase_cell(s+3)};
+                    const auto base=dist_index(x,y,z,0);
+                    limited+=detail::collide_four(config_,colors,x,y,z,cells,fa_.data()+base,fb_.data()+base);
+                    x+=3;
+                    continue;
+                }
+#endif
+                const auto cell=phase_cell(s);
                 if (config_.phase_model == TwoPhaseModel::ColorGradient) {
                     const auto base = dist_index(x, y, z, 0);
                     const auto gradient = colors.gradient(lattice, x, y, z);
@@ -721,7 +735,7 @@ void TwoPhaseSolver3D::collide(bool open) {
                     source_b,
                     1.0 / config_.tau_b);
                 limited += detail::limit_populations(
-                    q_, population_a, population_b, rho_a_[s]);
+                    q_, population_a.data(), population_b.data(), rho_a_[s]);
                 for (int q = 0; q < q_; ++q) {
                     fa_[dist_index(x, y, z, q)] = population_a[q];
                     fb_[dist_index(x, y, z, q)] = population_b[q];

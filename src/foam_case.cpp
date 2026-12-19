@@ -530,10 +530,12 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
               "pressureProbes", "inletBoundary", "twoPhaseModel", "surfaceTension",
               "lesModel","Cs","Cw","wallDamping","lateralBoundary","outletBoundary",
               "convectionSpeed","spongeCells","spongeStrength","referenceArea","forceStart",
-              "periodicChannel","wallModel","channelStart","wallSampleLayer","threads"});
+              "periodicChannel","wallModel","channelStart","wallSampleLayer","threads","cpuKernel"});
     const int threads=integer(number(d,"threads",1),"threads",true);
     detail::validate_threads(threads);
     c.single.threads=c.single3d.threads=c.two.threads=c.two3d.threads=threads;
+    c.single.cpu_kernel=c.single3d.cpu_kernel=c.two.cpu_kernel=c.two3d.cpu_kernel=
+        resolve_cpu_kernel(parse_cpu_kernel(word(d,"cpuKernel","auto")));
     const auto model = word(d, "model", "singlePhase"), lattice = word(d, "lattice", "D2Q9"),
                collision = word(d, "collision", "MRT");
     need(model == "singlePhase" || model == "twoPhase", "Unknown LBM model");
@@ -1150,6 +1152,9 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
               << " steps=" << c.steps << " deltaT=" << previous.units.time_step
               << " threads=" << (single?(previous.two_dimensional?c.single.threads:c.single3d.threads)
                                         :(previous.two_dimensional?c.two.threads:c.two3d.threads));
+    const auto kernel=single?(previous.two_dimensional?c.single.cpu_kernel:c.single3d.cpu_kernel)
+                            :(previous.two_dimensional?c.two.cpu_kernel:c.two3d.cpu_kernel);
+    std::cout << " cpuKernel=" << cpu_kernel_name(kernel);
     if constexpr (single) {
         const double tau=previous.two_dimensional?c.single.tau:c.single3d.tau;
         std::cout << " tau=" << tau << " reference Re=" <<
