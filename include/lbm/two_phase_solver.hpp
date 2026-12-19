@@ -2,6 +2,7 @@
 
 #include "lbm/openfoam.hpp"
 #include "lbm/two_phase_diagnostics.hpp"
+#include "lbm/two_phase_model.hpp"
 
 #include "lbm/collision.hpp"
 #include "lbm/geometry_mask.hpp"
@@ -46,6 +47,10 @@ struct TwoPhaseConfig {
     double forchheimer_drag_scale = 0.02;
     CollisionModel collision_model = CollisionModel::MRT;
     MrtRelaxationRates mrt{};
+    TwoPhaseModel phase_model = TwoPhaseModel::ShanChen;
+    double surface_tension = 0.01; // 颜色梯度模型的格子单位表面张力
+    OpenBoundaryModel open_boundary = OpenBoundaryModel::Legacy;
+    double outlet_density = 1.0;
 };
 
 struct TwoPhaseDiagnostics {
@@ -122,7 +127,8 @@ private:
 
     void compute_macroscopic(bool open);
     void compute_forces(bool initializing, bool open);
-    void collide();
+    void compute_shan_chen_forces(bool open);
+    void collide(bool open);
     void recolor();
     void stream();
     void apply_inlet_outlet();

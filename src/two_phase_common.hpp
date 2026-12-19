@@ -81,12 +81,12 @@ void subtract_half_source(double* f, const Population& source, int q_count) {
 // 在保持每个方向总量的前提下，把截断残差按剩余容量分摊到各方向。
 // 总分布为负时不存在非负拆分，不掩盖这类不稳定性，保留原值供诊断。
 template<class Candidate>
-bool split_populations(int count, double* fa, double* fb, double a, Candidate candidate) {
-    D3Population total{}, red{};
+bool split_mixture(int count, const double* total, double* fa, double* fb, double a,
+                   Candidate candidate) {
+    D3Population red{};
     double sum = 0, available = 0;
     for (int q = 0; q < count; ++q) {
-        total[q] = fa[q] + fb[q];
-        if (total[q] < 0) return false;
+        if (total[q] < 0 || !std::isfinite(total[q])) return false;
         red[q] = std::clamp(candidate(q, total[q]), 0.0, total[q]);
         sum += red[q];
         available += total[q] - red[q];
@@ -100,6 +100,13 @@ bool split_populations(int count, double* fa, double* fb, double a, Candidate ca
         fb[q] = total[q] - fa[q];
     }
     return true;
+}
+
+template<class Candidate>
+bool split_populations(int count, double* fa, double* fb, double a, Candidate candidate) {
+    D3Population total{};
+    for (int q = 0; q < count; ++q) total[q] = fa[q] + fb[q];
+    return split_mixture(count, total.data(), fa, fb, a, candidate);
 }
 
 // 尖锐纯相界面在过松弛时可能产生负组分。只修正异常格点，不给纯相添加底密度。

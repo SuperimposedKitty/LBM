@@ -1,5 +1,6 @@
 #include "lbm/two_phase_solver.hpp"
 #include "two_phase_common.hpp"
+#include "color_gradient.hpp"
 
 #include <algorithm>
 #include <array>
@@ -38,6 +39,7 @@ TwoPhaseSolver::TwoPhaseSolver(int nx, int ny, TwoPhaseConfig config)
     if (nx <= 4 || ny <= 4) {
         throw std::invalid_argument("Two-phase grid dimensions must be greater than 4.");
     }
+    detail::validate_phase_model(config_);
     detail::validate_collision_parameters(
         config_.collision_model, config_.tau_a, config_.mrt);
     detail::validate_collision_parameters(
@@ -128,12 +130,12 @@ void TwoPhaseSolver::initialize_capillary_displacement() {
             porosity_[s] = solid_[s] ? 0.0 :
                 (is_porous_column(x) ? config_.porous_porosity : config_.free_flow_porosity);
 
-            const double rho_a = config_.rho_low;
-            const double rho_b = solid_[s] ? config_.rho_low : config_.rho_high;
-            set_equilibrium_cell(x, y, rho_a, rho_b, 0.0, 0.0);
+            if (geometry_cells_[s] == GeometryCell::Inlet)
+                set_equilibrium_cell(x, y, config_.rho_high, config_.rho_low, config_.inlet_velocity, 0);
+            else
+                set_equilibrium_cell(x, y, config_.rho_low, solid_[s] ? config_.rho_low : config_.rho_high, 0, 0);
         }
     }
-    apply_inlet_outlet();
     compute_forces(true, true);
 }
 
@@ -227,8 +229,8 @@ void TwoPhaseSolver::step() {
     if (!geometry_displacement_initialized_)
         throw std::logic_error("Initialize capillary or geometry before open two-phase steps.");
     // 已缓存当前时间层的物理速度和力；迁移后一次性构造下一时间层。
-    collide();
-    recolor();
+    collide(true);
+    if (config_.phase_model == TwoPhaseModel::ShanChen) recolor();
     stream();
     apply_inlet_outlet();
     compute_macroscopic(true);
@@ -236,8 +238,8 @@ void TwoPhaseSolver::step() {
 
 void TwoPhaseSolver::step_closed() {
     // 封闭域更新不施加入口/出口，只依赖固壁反弹和体力演化。
-    collide();
-    recolor();
+    collide(false);
+    if (config_.phase_model == TwoPhaseModel::ShanChen) recolor();
     stream();
     compute_macroscopic(false);
 }
@@ -441,13 +443,7 @@ void TwoPhaseSolver::compute_macroscopic(bool open) {
     compute_forces(false, open);
 }
 
-void TwoPhaseSolver::compute_forces(bool initializing, bool open) {
-    if (initializing) limited_cells_ = 0;
-    std::fill(force_ax_.begin(), force_ax_.end(), 0.0);
-    std::fill(force_ay_.begin(), force_ay_.end(), 0.0);
-    std::fill(force_bx_.begin(), force_bx_.end(), 0.0);
-    std::fill(force_by_.begin(), force_by_.end(), 0.0);
-
+void TwoPhaseSolver::compute_shan_chen_forces(bool open) {
     // contact_angle_degrees 通过 cos(theta) 转换为壁面对两相的相反偏好。
     const double contact_angle = config_.contact_angle_degrees * pi / 180.0;
     const double wetting_bias = config_.wall_adhesion_strength * std::cos(contact_angle);
@@ -590,6 +586,23 @@ void TwoPhaseSolver::compute_forces(bool initializing, bool open) {
                     }
                 }
             }
+        }
+    }
+}
+
+void TwoPhaseSolver::compute_forces(bool initializing, bool open) {
+    if (initializing) limited_cells_ = 0;
+    std::fill(force_ax_.begin(), force_ax_.end(), 0.0);
+    std::fill(force_ay_.begin(), force_ay_.end(), 0.0);
+    std::fill(force_bx_.begin(), force_bx_.end(), 0.0);
+    std::fill(force_by_.begin(), force_by_.end(), 0.0);
+    if (config_.phase_model == TwoPhaseModel::ShanChen) compute_shan_chen_forces(open);
+
+    for (int y = 0; y < ny_; ++y) {
+        for (int x = 0; x < nx_; ++x) {
+            const int s = scalar_index(x, y);
+            if (solid_[s]) continue;
+            const double total_rho = std::max(rho_[s], min_density);
             force_ax_[s] += config_.body_force_x * rho_a_[s] / total_rho;
             force_bx_[s] += config_.body_force_x * rho_b_[s] / total_rho;
             force_ay_[s] += config_.body_force_y * rho_a_[s] / total_rho;
@@ -597,7 +610,9 @@ void TwoPhaseSolver::compute_forces(bool initializing, bool open) {
 
             detail::PhaseCell cell{rho_a_[s], rho_b_[s], {ux_[s], uy_[s]},
                 {force_ax_[s], force_ay_[s]}, {force_bx_[s], force_by_[s]}};
-            const bool prescribed = initializing || (open && geometry_cells_[s] == GeometryCell::Inlet);
+            const bool prescribed = initializing || (open &&
+                config_.open_boundary == OpenBoundaryModel::Legacy &&
+                geometry_cells_[s] == GeometryCell::Inlet);
             cell.center_velocity(config_, porosity_[s], prescribed);
             ux_[s] = cell.u[0];
             uy_[s] = cell.u[1];
@@ -614,7 +629,10 @@ void TwoPhaseSolver::compute_forces(bool initializing, bool open) {
     }
 }
 
-void TwoPhaseSolver::collide() {
+void TwoPhaseSolver::collide(bool open) {
+    const detail::ColorGrid colors{nx_, ny_, 1, rho_a_, rho_b_, solid_, geometry_cells_,
+                                   open, config_.contact_angle_degrees * pi / 180.0};
+    const auto& lattice = detail::flow_lattice2d();
     limited_cells_ = 0;
     for (int y = 0; y < ny_; ++y) {
         for (int x = 0; x < nx_; ++x) {
@@ -623,6 +641,15 @@ void TwoPhaseSolver::collide() {
                 continue;
             }
 
+            const detail::PhaseCell cell{rho_a_[s], rho_b_[s], {ux_[s], uy_[s]},
+                {force_ax_[s], force_ay_[s]}, {force_bx_[s], force_by_[s]}};
+            if (config_.phase_model == TwoPhaseModel::ColorGradient) {
+                const auto base = dist_index(x, y, 0);
+                const auto gradient = colors.gradient(lattice, x, y, 0);
+                limited_cells_ += detail::collide_color(config_, lattice, cell, gradient,
+                    fa_.data() + base, fb_.data() + base);
+                continue;
+            }
             detail::D2Q9Population population_a{};
             detail::D2Q9Population population_b{};
             for (int q = 0; q < D2Q9::q; ++q) {
@@ -633,8 +660,6 @@ void TwoPhaseSolver::collide() {
                 ux_[s], uy_[s], force_ax_[s], force_ay_[s]);
             const detail::D2Q9Population source_b = detail::guo_source(
                 ux_[s], uy_[s], force_bx_[s], force_by_[s]);
-            const detail::PhaseCell cell{rho_a_[s], rho_b_[s], {ux_[s], uy_[s]},
-                {force_ax_[s], force_ay_[s]}, {force_bx_[s], force_by_[s]}};
             const auto v = cell.equilibrium_velocity(detail::flow_lattice2d(),
                 population_a.data(), config_.tau_a, config_.tau_b);
             detail::collide_population(
@@ -747,15 +772,23 @@ void TwoPhaseSolver::apply_inlet_outlet() {
     for (int y = 0; y < ny_; ++y) {
         for (int x = 0; x < nx_; ++x) {
             const GeometryCell cell = geometry_cells_[scalar_index(x, y)];
+            if (cell != GeometryCell::Inlet && cell != GeometryCell::Outlet) continue;
+            if (config_.open_boundary == OpenBoundaryModel::VelocityPressure) {
+                const bool inlet = cell == GeometryCell::Inlet;
+                const auto base = dist_index(x, y, 0);
+                if (porosity_[scalar_index(x, y)] < config_.free_flow_porosity)
+                    throw std::invalid_argument("velocityPressure requires free-flow boundary cells.");
+                detail::color_boundary(detail::flow_lattice2d(), fa_, fb_, base,
+                    inlet, config_.rho_high/(config_.rho_high+config_.rho_low), config_.outlet_density,
+                    {config_.body_force_x, config_.body_force_y, 0},
+                    {config_.inlet_velocity, inlet ? 0 : uy_[scalar_index(x-1,y)], 0});
+                continue;
+            }
             if (cell == GeometryCell::Inlet) {
                 set_equilibrium_cell(
                     x, y, config_.rho_high, config_.rho_low, config_.inlet_velocity, 0.0);
                 continue;
             }
-            if (cell != GeometryCell::Outlet) {
-                continue;
-            }
-
             // 与三维一致，复制上游全部分布，保留非平衡应力和组分通量。
             const int source = dist_index(x - 1, y, 0);
             const int target = dist_index(x, y, 0);
@@ -795,7 +828,8 @@ FoamSnapshot TwoPhaseSolver::openfoam_snapshot() const {
     snapshot.nz = 1;
     snapshot.two_dimensional = true;
     snapshot.two_phase = true;
-    snapshot.interaction_strength = config_.interaction_strength;
+    snapshot.interaction_strength = config_.phase_model == TwoPhaseModel::ShanChen
+        ? config_.interaction_strength : 0.0;
     snapshot.cells.resize(rho_.size());
     for (std::size_t i = 0; i < snapshot.cells.size(); ++i) {
         auto& cell = snapshot.cells[i];

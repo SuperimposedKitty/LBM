@@ -53,6 +53,7 @@ add_library(lbm
     src/openfoam.cpp
     src/collision.cpp
     src/collision3d.cpp
+    src/color_gradient.cpp
     src/geometry_mask.cpp
     src/geometry_mask3d.cpp
     src/solver.cpp
@@ -222,4 +223,10 @@ if(BUILD_TESTING)
     target_include_directories(lbm_two_phase_tests PRIVATE src)
     configure_lbm_target(lbm_two_phase_tests)
     add_test(NAME lbm_two_phase COMMAND $<TARGET_FILE:lbm_two_phase_tests>)
+
+    add_executable(lbm_color_gradient_tests tests/color_gradient.cpp)
+    target_link_libraries(lbm_color_gradient_tests PRIVATE lbm)
+    target_include_directories(lbm_color_gradient_tests PRIVATE src)
+    configure_lbm_target(lbm_color_gradient_tests)
+    add_test(NAME lbm_color_gradient COMMAND $<TARGET_FILE:lbm_color_gradient_tests>)
 endif()

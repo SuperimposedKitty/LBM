@@ -128,7 +128,8 @@ int main() {
             ++run;
         root /= std::to_string(run);
         std::filesystem::create_directories(root);
-        for (const auto *name : {"channel2d", "droplet2d", "displacement3d", "closed3d"}) {
+        for (const auto *name : {"channel2d", "droplet2d", "displacement3d", "closed3d",
+                                 "colorWetting2d", "colorDisplacement3d"}) {
             auto source = std::filesystem::path(LBM_CASES_DIR) / name;
             auto path = root / (std::string("input_test_") + name);
             std::filesystem::create_directories(path);
@@ -183,6 +184,38 @@ int main() {
             lbm::set_fields_case(path);
             auto c = lbm::read_foam_case(path);
             const auto &s = c.initial;
+            if (std::string(name) == "colorWetting2d") {
+                check(c.two.phase_model == lbm::TwoPhaseModel::ColorGradient &&
+                      s.interaction_strength == 0 && c.two.surface_tension == 0.025 &&
+                      c.two.contact_angle_degrees == 60 && c.two.recoloring_strength == 0.7,
+                      "Color-gradient parameters lost");
+                const auto file = path / "system" / "lbmDict";
+                const auto original = read(file);
+                for (const auto* bad : {"surfaceTension -1;", "wallAdhesion 0.1;",
+                                        "interactionStrength 3;"}) {
+                    write(file, replaced(original, "surfaceTension 0.025;", bad));
+                    rejects([&] { lbm::read_foam_case(path); });
+                }
+                write(file, replaced(original, "colorGradient", "unknown"));
+                rejects([&] { lbm::read_foam_case(path); });
+                write(file, replaced(original, "contactAngle 60", "contactAngle 180"));
+                rejects([&] { lbm::read_foam_case(path); });
+                write(file, original);
+            } else if (std::string(name) == "colorDisplacement3d") {
+                check(c.two3d.phase_model == lbm::TwoPhaseModel::ColorGradient &&
+                      c.two3d.open_boundary == lbm::OpenBoundaryModel::VelocityPressure &&
+                      c.two3d.outlet_density == 1.02 && c.two3d.inlet_velocity == 0.008 &&
+                      c.two3d.rho_low == 0 && c.two3d.surface_tension == 0.004,
+                      "Color-gradient pressure boundary lost");
+                const auto file = path / "0" / "rho";
+                const auto original = read(file);
+                write(file, replaced(original, "fixedValue", "zeroGradient"));
+                rejects([&] { lbm::read_foam_case(path); });
+                write(file, original);
+            } else if (s.two_phase) {
+                check(c.two.phase_model == lbm::TwoPhaseModel::ShanChen &&
+                      c.two3d.phase_model == lbm::TwoPhaseModel::ShanChen, "Legacy model changed");
+            }
             if (std::string(name) == "closed3d")
                 check(std::abs(s.spacing[0] * (s.nx - 2) - 8e-6) < 1e-15,
                       "Scaled coordinates lost");
@@ -260,10 +293,10 @@ int main() {
                     min_a = std::min(min_a, a);
                     max_a = std::max(max_a, a);
                 }
-                if (std::string(name) == "droplet2d")
+                if (s.two_dimensional)
                     check(max_a - min_a > 0.9, "Sphere setFields failed");
             }
-            if (std::string(name) == "displacement3d") {
+            if (s.two_phase && !s.two_dimensional) {
                 int porous = 0;
                 for (auto i : c.cell_order)
                     if (s.cells[i].porosity < 0.5)

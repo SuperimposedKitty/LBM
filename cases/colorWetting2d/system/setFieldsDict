@@ -1,0 +1,24 @@
+FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    location "system";
+    object setFieldsDict;
+}
+defaultFieldValues
+(
+ volVectorFieldValue U (0 0 0)
+ volScalarFieldValue rho 1
+ volScalarFieldValue porosity 1
+ volScalarFieldValue alpha.A 0
+);
+regions
+(
+ sphereToCell
+ {
+  centre (32 0 0.5);
+  radius 12;
+  fieldValues (volScalarFieldValue alpha.A 1);
+ }
+);

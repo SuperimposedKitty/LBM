@@ -1,5 +1,6 @@
 #include "lbm/two_phase_solver3d.hpp"
 #include "two_phase_common.hpp"
+#include "color_gradient.hpp"
 
 #include "lbm/grid3d.hpp"
 
@@ -41,6 +42,7 @@ TwoPhaseSolver3D::TwoPhaseSolver3D(
         throw std::invalid_argument(
             "Two-phase 3D grid dimensions must all be greater than 4.");
     }
+    detail::validate_phase_model(config_);
     detail::validate_collision_parameters3d(
         config_.collision_model, config_.tau_a, config_.mrt);
     detail::validate_collision_parameters3d(
@@ -229,16 +231,16 @@ void TwoPhaseSolver3D::step() {
         throw std::logic_error(
             "initialize_geometry_displacement must be called before open 3D steps.");
     }
-    collide();
-    recolor();
+    collide(true);
+    if (config_.phase_model == TwoPhaseModel::ShanChen) recolor();
     stream();
     apply_geometry_boundaries();
     compute_macroscopic(true);
 }
 
 void TwoPhaseSolver3D::step_closed() {
-    collide();
-    recolor();
+    collide(false);
+    if (config_.phase_model == TwoPhaseModel::ShanChen) recolor();
     stream();
     compute_macroscopic(false);
 }
@@ -446,14 +448,8 @@ void TwoPhaseSolver3D::compute_macroscopic(bool open) {
     compute_forces(false, open);
 }
 
-void TwoPhaseSolver3D::compute_forces(bool initializing, bool open) {
-    if (initializing) limited_cells_ = 0;
+void TwoPhaseSolver3D::compute_shan_chen_forces(bool open) {
     const auto& lattice = lattice3d(config_.lattice_model);
-    for (int axis = 0; axis < 3; ++axis) {
-        std::fill(force_a_[axis].begin(), force_a_[axis].end(), 0.0);
-        std::fill(force_b_[axis].begin(), force_b_[axis].end(), 0.0);
-        interaction_force_balance_[axis] = 0.0;
-    }
 
     for (int z = 0; z < nz_; ++z) {
         for (int y = 0; y < ny_; ++y) {
@@ -547,8 +543,6 @@ void TwoPhaseSolver3D::compute_forces(bool initializing, bool open) {
     const double wetting_bias =
         config_.wall_adhesion_strength *
         std::cos(config_.contact_angle_degrees * pi / 180.0);
-    const std::array<double, 3> body_force{
-        config_.body_force_x, config_.body_force_y, config_.body_force_z};
 
     for (int z = 0; z < nz_; ++z) {
         for (int y = 0; y < ny_; ++y) {
@@ -578,10 +572,6 @@ void TwoPhaseSolver3D::compute_forces(bool initializing, bool open) {
                         wetting_bias * psi_a * wall_normal[axis];
                     force_b_[axis][s] -=
                         wetting_bias * psi_b * wall_normal[axis];
-                    force_a_[axis][s] +=
-                        body_force[axis] * rho_a_[s] / total_rho;
-                    force_b_[axis][s] +=
-                        body_force[axis] * rho_b_[s] / total_rho;
                 }
 
                 if (config_.bottom_wall_repulsion_strength > 0.0 &&
@@ -600,10 +590,37 @@ void TwoPhaseSolver3D::compute_forces(bool initializing, bool open) {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+void TwoPhaseSolver3D::compute_forces(bool initializing, bool open) {
+    if (initializing) limited_cells_ = 0;
+    for (int axis = 0; axis < 3; ++axis) {
+        std::fill(force_a_[axis].begin(), force_a_[axis].end(), 0.0);
+        std::fill(force_b_[axis].begin(), force_b_[axis].end(), 0.0);
+        interaction_force_balance_[axis] = 0.0;
+    }
+    if (config_.phase_model == TwoPhaseModel::ShanChen) compute_shan_chen_forces(open);
+    const std::array<double, 3> body_force{
+        config_.body_force_x, config_.body_force_y, config_.body_force_z};
+    for (int z = 0; z < nz_; ++z) {
+        for (int y = 0; y < ny_; ++y) {
+            for (int x = 0; x < nx_; ++x) {
+                const std::size_t s = scalar_index(x, y, z);
+                if (solid_[s]) continue;
+                const double total_rho = std::max(rho_[s], min_density);
+                for (int axis = 0; axis < 3; ++axis) {
+                    force_a_[axis][s] += body_force[axis] * rho_a_[s] / total_rho;
+                    force_b_[axis][s] += body_force[axis] * rho_b_[s] / total_rho;
+                }
 
                 detail::PhaseCell cell{rho_a_[s], rho_b_[s], {velocity_[0][s], velocity_[1][s], velocity_[2][s]},
                     {force_a_[0][s], force_a_[1][s], force_a_[2][s]}, {force_b_[0][s], force_b_[1][s], force_b_[2][s]}};
-                const bool prescribed = initializing || (open && geometry_cells_[s] == GeometryCell::Inlet);
+                const bool prescribed = initializing || (open &&
+                    config_.open_boundary == OpenBoundaryModel::Legacy &&
+                    geometry_cells_[s] == GeometryCell::Inlet);
                 cell.center_velocity(config_, porosity_[s], prescribed);
                 for (int k = 0; k < 3; ++k) {
                     velocity_[k][s] = cell.u[k];
@@ -624,13 +641,25 @@ void TwoPhaseSolver3D::compute_forces(bool initializing, bool open) {
     }
 }
 
-void TwoPhaseSolver3D::collide() {
+void TwoPhaseSolver3D::collide(bool open) {
+    const detail::ColorGrid colors{nx_, ny_, nz_, rho_a_, rho_b_, solid_, geometry_cells_,
+                                   open, config_.contact_angle_degrees * pi / 180.0};
+    const auto& lattice = lattice3d(config_.lattice_model);
     limited_cells_ = 0;
     for (int z = 0; z < nz_; ++z) {
         for (int y = 0; y < ny_; ++y) {
             for (int x = 0; x < nx_; ++x) {
                 const std::size_t s = scalar_index(x, y, z);
                 if (solid_[s]) {
+                    continue;
+                }
+                const detail::PhaseCell cell{rho_a_[s], rho_b_[s], {velocity_[0][s], velocity_[1][s], velocity_[2][s]},
+                    {force_a_[0][s], force_a_[1][s], force_a_[2][s]}, {force_b_[0][s], force_b_[1][s], force_b_[2][s]}};
+                if (config_.phase_model == TwoPhaseModel::ColorGradient) {
+                    const auto base = dist_index(x, y, z, 0);
+                    const auto gradient = colors.gradient(lattice, x, y, z);
+                    limited_cells_ += detail::collide_color(config_, lattice, cell, gradient,
+                        fa_.data() + base, fb_.data() + base);
                     continue;
                 }
                 detail::D3Population population_a{};
@@ -655,8 +684,6 @@ void TwoPhaseSolver3D::collide() {
                     force_b_[0][s],
                     force_b_[1][s],
                     force_b_[2][s]);
-                const detail::PhaseCell cell{rho_a_[s], rho_b_[s], {velocity_[0][s], velocity_[1][s], velocity_[2][s]},
-                    {force_a_[0][s], force_a_[1][s], force_a_[2][s]}, {force_b_[0][s], force_b_[1][s], force_b_[2][s]}};
                 const auto v = cell.equilibrium_velocity(lattice3d(config_.lattice_model),
                     population_a.data(), config_.tau_a, config_.tau_b);
                 detail::collide_population3d(
@@ -779,6 +806,19 @@ void TwoPhaseSolver3D::apply_geometry_boundaries() {
             for (int x = 0; x < nx_; ++x) {
                 const GeometryCell cell =
                     geometry_cells_[scalar_index(x, y, z)];
+                if (cell != GeometryCell::Inlet && cell != GeometryCell::Outlet) continue;
+                if (config_.open_boundary == OpenBoundaryModel::VelocityPressure) {
+                    const bool inlet = cell == GeometryCell::Inlet;
+                    const auto base = dist_index(x, y, z, 0);
+                    if (porosity_[scalar_index(x, y, z)] < config_.free_flow_porosity)
+                        throw std::invalid_argument("velocityPressure requires free-flow boundary cells.");
+                    const auto source = scalar_index(inlet ? x+1 : x-1, y, z);
+                    detail::color_boundary(lattice3d(config_.lattice_model), fa_, fb_, base,
+                        inlet, config_.rho_high/(config_.rho_high+config_.rho_low), config_.outlet_density,
+                        {config_.body_force_x, config_.body_force_y, config_.body_force_z},
+                        {config_.inlet_velocity, inlet ? 0 : velocity_[1][source], inlet ? 0 : velocity_[2][source]});
+                    continue;
+                }
                 if (cell == GeometryCell::Inlet) {
                     set_equilibrium_cell(
                         x,
@@ -813,7 +853,8 @@ FoamSnapshot TwoPhaseSolver3D::openfoam_snapshot() const {
     snapshot.nz = nz_;
     snapshot.two_dimensional = false;
     snapshot.two_phase = true;
-    snapshot.interaction_strength = config_.interaction_strength;
+    snapshot.interaction_strength = config_.phase_model == TwoPhaseModel::ShanChen
+        ? config_.interaction_strength : 0.0;
     snapshot.cells.resize(rho_.size());
     for (std::size_t i = 0; i < snapshot.cells.size(); ++i) {
         auto& cell = snapshot.cells[i];

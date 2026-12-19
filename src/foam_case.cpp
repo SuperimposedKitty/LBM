@@ -498,7 +498,7 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
               "contactAngle", "wallAdhesion", "recoloring", "bodyForce", "poreDiameter",
               "darcyDrag", "forchheimerDrag", "acceleration", "openBoundary", "wallBoundary",
               "inletProfile", "maxMach", "densityWarning", "referenceLength", "inletRampTime", "convergence",
-              "pressureProbes", "inletBoundary"});
+              "pressureProbes", "inletBoundary", "twoPhaseModel", "surfaceTension"});
     const auto model = word(d, "model", "singlePhase"), lattice = word(d, "lattice", "D2Q9"),
                collision = word(d, "collision", "MRT");
     need(model == "singlePhase" || model == "twoPhase", "Unknown LBM model");
@@ -506,6 +506,16 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
     need(collision == "MRT" || collision == "BGK", "Unknown collision model");
     c.initial.two_phase = model == "twoPhase";
     c.initial.two_dimensional = lattice == "D2Q9";
+    const auto phase_model = word(d, "twoPhaseModel", "shanChen");
+    need(phase_model == "shanChen" || phase_model == "colorGradient", "Unknown twoPhaseModel");
+    need(c.initial.two_phase || !d.count("twoPhaseModel"), "twoPhaseModel requires twoPhase");
+    const bool color = phase_model == "colorGradient";
+    need(color || !d.count("surfaceTension"), "surfaceTension requires colorGradient");
+    need(!color || (!d.count("interactionStrength") && !d.count("wallAdhesion")),
+         "Remove Shan-Chen interactionStrength and wallAdhesion for colorGradient");
+    c.two.phase_model = c.two3d.phase_model =
+        color ? TwoPhaseModel::ColorGradient : TwoPhaseModel::ShanChen;
+    c.two.surface_tension = c.two3d.surface_tension = number(d, "surfaceTension", 0.01);
     if (d.count("pressureProbes")) {
         Cursor probes(d.at("pressureProbes"));
         probes.expect("(");
@@ -523,8 +533,8 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
     need(open=="legacy" || open=="velocityPressure","Unknown openBoundary");
     need(wall=="halfway" || wall=="interpolated","Unknown wallBoundary");
     need(profile=="uniform" || profile=="parabolic","Unknown inletProfile");
-    need(!c.initial.two_phase || (open=="legacy" && wall=="halfway" && profile=="uniform"),
-         "Precision boundary options currently require singlePhase");
+    need(!c.initial.two_phase || ((color || open=="legacy") && wall=="halfway" && profile=="uniform"),
+         "Two-phase boundaries require halfway walls and uniform inlet; velocityPressure requires colorGradient");
     need(profile=="uniform" || c.initial.two_dimensional,"Parabolic inlet currently requires D2Q9");
     need(profile=="uniform" || open=="velocityPressure","Parabolic inlet requires velocityPressure");
     const auto inlet_boundary=word(d,"inletBoundary","zouHe");
@@ -534,6 +544,7 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
     c.single.flow.regularized_inlet=c.single3d.flow.regularized_inlet=inlet_boundary=="regularized";
     c.single.flow.open_boundary=c.single3d.flow.open_boundary=
         open=="legacy"?OpenBoundaryModel::Legacy:OpenBoundaryModel::VelocityPressure;
+    if (color) c.two.open_boundary = c.two3d.open_boundary = c.single.flow.open_boundary;
     c.single.flow.interpolated_walls=c.single3d.flow.interpolated_walls=wall=="interpolated";
     c.parabolic_inlet=profile=="parabolic";
     c.max_mach=number(d,"maxMach",0.15);
@@ -544,10 +555,17 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
     c.two.tau_a = c.two3d.tau_a = number(d, "tauA", 1);
     c.two.tau_b = c.two3d.tau_b = number(d, "tauB", 1);
     c.initial.interaction_strength = c.two.interaction_strength = c.two3d.interaction_strength =
-        number(d, "interactionStrength", 3);
+        number(d, "interactionStrength", color ? 0 : 3);
     c.two.contact_angle_degrees = c.two3d.contact_angle_degrees = number(d, "contactAngle", 90);
     c.two.wall_adhesion_strength = c.two3d.wall_adhesion_strength = number(d, "wallAdhesion", 0.08);
-    c.two.recoloring_strength = c.two3d.recoloring_strength = number(d, "recoloring", 0);
+    c.two.recoloring_strength = c.two3d.recoloring_strength = number(d, "recoloring", color ? 0.7 : 0);
+    if (color) {
+        need(c.two.surface_tension >= 0, "surfaceTension must be nonnegative");
+        need(c.two.contact_angle_degrees > 0 && c.two.contact_angle_degrees < 180,
+             "Color-gradient contactAngle must be in (0,180)");
+        need(c.two.recoloring_strength >= 0 && c.two.recoloring_strength <= 1,
+             "Color-gradient recoloring must be in [0,1]");
+    }
     c.two.porous_pore_diameter = c.two3d.porous_pore_diameter = number(d, "poreDiameter", 40);
     c.two.darcy_drag_scale = c.two3d.darcy_drag_scale = number(d, "darcyDrag", 0.06);
     c.two.forchheimer_drag_scale = c.two3d.forchheimer_drag_scale =
@@ -769,7 +787,7 @@ FoamCase read_foam_case(const std::filesystem::path &path) {
     bool inlet_seen = false, outlet_seen = false;
     double inlet_rho = 1, inlet_alpha = 1;
     double outlet_rho=1;
-    const bool precision=c.single.flow.open_boundary==OpenBoundaryModel::VelocityPressure && !s.two_phase;
+    const bool precision=c.single.flow.open_boundary==OpenBoundaryModel::VelocityPressure;
     for (const auto &patch : mesh.patches) {
         auto bc = Cursor(required(u.patches, patch.name)).dict();
         auto rb = Cursor(required(rho.patches, patch.name)).dict();
@@ -832,7 +850,8 @@ FoamCase read_foam_case(const std::filesystem::path &path) {
                     need(a >= 0 && a <= 1, "Two-phase inlet alpha.A must lie in [0,1]");
                 }
                 if (inlet_seen)
-                    need(near(c.inlet_velocity, v[0]) && near(inlet_rho, r) && near(inlet_alpha, a),
+                    need(near(c.inlet_velocity, v[0]) && near(inlet_alpha, a) &&
+                             ((precision && s.two_phase) || near(inlet_rho, r)),
                          "All inlet patches must share uniform values");
                 inlet_seen = true;
                 c.inlet_velocity = v[0];
@@ -867,12 +886,16 @@ FoamCase read_foam_case(const std::filesystem::path &path) {
          "Open flow requires both left inlet and right outlet");
     for (std::size_t id : c.cell_order)
         if (s.cells[id].boundary) {
+            need(!precision || !s.two_phase || s.cells[id].porosity == 1,
+                 "Color-gradient velocityPressure requires free-flow boundary cells");
             auto adjacent = s.cells[id].boundary == 1 ? id + 1 : id - 1;
             need(adjacent < s.cells.size() && !s.cells[adjacent].solid,
                  "Inlet/outlet needs adjacent fluid cell");
         }
     c.single.initial_rho = c.single3d.initial_rho = precision?outlet_rho:inlet_rho;
     c.single.flow.outlet_density=c.single3d.flow.outlet_density=outlet_rho;
+    c.two.outlet_density = c.two3d.outlet_density = outlet_rho;
+    if (precision && s.two_phase) inlet_rho = outlet_rho;
     c.two.inlet_velocity = c.two3d.inlet_velocity = c.inlet_velocity;
     c.two.rho_high = c.two3d.rho_high = inlet_rho * inlet_alpha;
     c.two.rho_low = c.two3d.rho_low = open ? inlet_rho * (1 - inlet_alpha) : 0.02;
@@ -973,6 +996,17 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
         const double tau=previous.two_dimensional?c.single.tau:c.single3d.tau;
         std::cout << " tau=" << tau << " reference Re=" <<
             reference_speed*c.reference_length/((tau-0.5)/3);
+    } else {
+        const auto print_model = [](const auto& config) {
+            if (config.phase_model == TwoPhaseModel::ColorGradient)
+                std::cout << " twoPhaseModel=colorGradient surfaceTension=" << config.surface_tension;
+            else
+                std::cout << " twoPhaseModel=shanChen interactionStrength=" << config.interaction_strength;
+            std::cout << " contactAngle=" << config.contact_angle_degrees
+                      << " recoloring=" << config.recoloring_strength;
+        };
+        if (previous.two_dimensional) print_model(c.two);
+        else print_model(c.two3d);
     }
     const int monitor_interval=c.convergence.interval>0?c.convergence.interval:c.write_interval;
     const bool check_force=reference_speed>0 && area>0 && std::any_of(previous.cells.begin(),previous.cells.end(),

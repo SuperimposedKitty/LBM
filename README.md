@@ -52,7 +52,7 @@ cases/channel2d/
 结果写到 `result/openfoam/channel2d/lbm.foam`，不会覆盖输入案例的 `0/` 和网格。重复求解仍覆盖同名结果。
 不同输入目录的末级名称应不同，否则它们对应相同结果目录。
 
-提供五个模板：
+提供七个模板：
 
 | 案例目录 | 模型 | 可修改内容 |
 | --- | --- | --- |
@@ -61,8 +61,10 @@ cases/channel2d/
 | `cases/droplet2d` | D2Q9 封闭两相液滴 | sphereToCell 半径、相分布、湿润参数 |
 | `cases/displacement3d` | D3Q27 三维驱替 | 入口相分数、boxToCell 多孔区 |
 | `cases/closed3d` | D3Q19 三维封闭域 | 20³ 网格，正反向初始速度层；观察剪切流随时间衰减 |
+| `cases/colorWetting2d` | D2Q9 颜色梯度静滴 | 下壁接触角、表面张力、界面锐化 |
+| `cases/colorDisplacement3d` | D3Q27 颜色梯度驱替 | 纯 A 驱替纯 B，定速入口、定压出口和多孔区 |
 
-运行 `lbm_blockMesh` 重建网格后，两个单相模板都**必须运行一次 `lbm_setFields`**：
+运行 `lbm_blockMesh` 重建网格后，需运行一次 `lbm_setFields` 应用区域初值。例如：
 `channel2d` 把圆柱写入 `0/solid`，`closed3d` 把初始速度层写入 `0/U`。
 直接运行求解器只会读取当前 `0/`，不会自动执行区域赋值。
 在 ParaView 中打开 `result/openfoam/channel2d/lbm.foam`，确认 Mesh Regions 中启用了 `internalMesh`，
@@ -75,6 +77,26 @@ cases/channel2d/
 将种子线放在圆柱上游、跨过通道高度。后期流场趋于稳定，时间动画变化较小；流线显示的是流动路径，
 不是随时间移动的粒子。`closed3d` 是有限初始扰动的衰减实验，不是持续驱动流；用切片显示 `vorticity` 更合适。
 `channel2d` 仍是格子单位案例，单独改变格点数不能视为网格收敛验证。SI 案例的等物理条件细化见下节；低雷诺数流动不保证出现交替脱落涡街。
+
+### 颜色梯度两相案例
+
+在项目根目录运行以下 PowerShell 命令。首次复制模板后，修改工作副本即可重算；仅改 `lbmDict` 时可以直接重跑求解器。
+
+```powershell
+New-Item -ItemType Directory -Force build/phase2 | Out-Null
+foreach ($name in 'colorWetting2d', 'colorDisplacement3d') {
+    $path = "build/phase2/$name"
+    if (!(Test-Path $path)) { Copy-Item "cases/$name" $path -Recurse }
+    .\bin\lbm_blockMesh.exe -case $path
+    .\bin\lbm_setFields.exe -case $path
+    .\bin\lbm_solver.exe -case $path
+}
+```
+
+用 ParaView 打开对应的 `result/openfoam/<案例名>/lbm.foam`，选择 `internalMesh` 和 `alpha.A`，取消跳过零时刻，固定色标为 [0,1] 后播放。
+二维案例从同一个半圆开始，可将 `contactAngle` 设为 60、90 或 120 比较末态铺展宽度。三维案例先用 `Slice`，法向 (0 0 1)、原点 (12 6 4)，沿 Z 方向观察 A 相从左向右穿过多孔区。切换到 `porosity` 可看到 x=10 到 14 的低孔隙度区域。
+
+`system/lbmDict` 在 `model twoPhase;` 下可选 `twoPhaseModel colorGradient;`。格子单位的 `surfaceTension` 控制毛细应力（默认 0.01），`recoloring` 控制界面锐化（默认 0.7），`contactAngle` 是从 A 相一侧量的静态角（默认 90 度）。不能同时指定 `interactionStrength` 或 `wallAdhesion`。不指定模型时仍用 `shanChen`。这组示例适用于低马赫数、两相体密度接近的流动，不是实际气液密度比或 SI 参数标定。实测结果见 [ACCURACY.md](ACCURACY.md) 第 10 节。
 
 ### 单相精度升级与物理单位
 
@@ -236,8 +258,8 @@ ParaView 仍可用完整 `p` 场查看压力分布。
 - 网格必须是轴对齐、活动方向等间距的正方形/立方体体素，可含挖空的固体区域；二维为一层 z 单元，前后面必须 `empty`，z 厚度可独立设置。
 - 导入原生 `polyMesh` 会根据单元中心重新映射编号，支持外部 OpenFOAM `blockMesh` 生成的多块共形均匀网格；不支持非均匀加密、斜网格、曲面单元、内部零厚度挡板、周期 patch 或任意非结构网格。矩形包围盒含填充固体格点最多 200 万个。
 - 自带 `lbm_blockMesh` 支持一个标准轴对齐 `hex`、`simpleGrading (1 1 1)`、空 `edges`/`mergePatchPairs`，以及命名为 `walls`、`inlet`、`outlet`、`frontAndBack` 的边界。它不是完整 OpenFOAM blockMesh 的替代品。
-- 左侧入口：网格 `patch`，U 为 `fixedValue uniform (ux 0 0)`；默认 legacy 模式的 rho（或 p）和两相 alpha.A 也用统一 fixedValue，右侧出口的 U/rho/alpha.A 为 `zeroGradient`。单相 velocityPressure 模式改用上节的速度入口/压力出口。封闭域可以没有入口出口。外部网格的 patch 名称不限，类型和方向仍须符合上述条件。
-- 静止固壁：网格 `wall`，U 为 `noSlip` 或零速度 `fixedValue`，标量为 `zeroGradient`。两相接触角通过 lbmDict 的 `contactAngle`/`wallAdhesion` 设置；尚不解析 OpenFOAM 接触角边界类型或移动壁面。原有顶盖、液滴碰撞专用 exe 保留原算法。
+- 左侧入口：网格 `patch`，U 为 `fixedValue uniform (ux 0 0)`；默认 legacy 模式的 rho（或 p）和两相 alpha.A 也用统一 fixedValue，右侧出口的 U/rho/alpha.A 为 `zeroGradient`。单相和颜色梯度模型可设 `openBoundary velocityPressure;`，入口 rho 为 `zeroGradient`，出口 rho 为 `fixedValue`，U 和两相 alpha.A 的边界类型不变。颜色梯度开口须为自由流单元，入口为均匀速度。封闭域可以没有入口出口。外部网格的 patch 名称不限，类型和方向仍须符合上述条件。
+- 静止固壁：网格 `wall`，U 为 `noSlip` 或零速度 `fixedValue`，标量为 `zeroGradient`。两相接触角通过 lbmDict 的 `contactAngle` 设置，只有 Shan-Chen 使用 `wallAdhesion`；尚不解析 OpenFOAM 接触角边界类型或移动壁面。原有顶盖、液滴碰撞专用 exe 保留原算法。
 - 可选 `0/solid` 使用单元中心的 0/1 标量掩膜；`setFieldsDict` 可用 `boxToCell`、`sphereToCell` 赋值。标为 1 的格点从输出流体网格中去除，界面使用静止反弹边界；入口和出口不能标为固体。它不改变输入 `constant/polyMesh`，也不是亚网格曲面边界。
 - `0/U`、`0/rho`（或 `0/p`）、`0/alpha.A` 支持 `uniform` 与 `nonuniform List<...>`，列表必须与输入网格单元数量一致；支持行注释、块注释、带引号的字典名。不支持 binary/gzip、宏引用、`#include`、`#codeStream` 或表达式，遇到会报错。
 - 未启用 SI 时，字段必须声明无量纲 `dimensions [0 0 0 0 0 0 0]`；几何坐标保持输入数值，**仅缩放几何不会自动标定物理单位**。SI 单相字段维度按上节设置。
@@ -246,9 +268,9 @@ ParaView 仍可用完整 `p` 场查看压力分布。
 
 修改 `system/controlDict` 的 `endTime` 和 `writeInterval` 控制计算与输出；只支持 `startTime 0`、`writeControl timeStep`。格子模式要求 `deltaT 1`；SI 模式 `endTime` 必须为正 `deltaT` 的整数倍，`writeInterval` 始终为步数。
 修改 `system/lbmDict` 可选择 singlePhase/twoPhase、D2Q9/D3Q19/D3Q27、BGK/MRT、tau/tauA/tauB。
-两相另支持 interactionStrength、bodyForce、contactAngle、wallAdhesion、recoloring、poreDiameter、darcyDrag、forchheimerDrag；单相支持 Guo 体力/加速度，但暂不支持多孔阻力。
+两相共用 bodyForce、contactAngle、recoloring、poreDiameter、darcyDrag、forchheimerDrag；Shan-Chen 另支持 interactionStrength、wallAdhesion；单相支持 Guo 体力/加速度，但暂不支持多孔阻力。
 
-两相入口按指定物理速度作半步力修正，出口逐方向复制上游 A/B 分布。两相 `lbm_solver` 在初始时刻及监测步打印 `massA/B`、`momentum`、`maxAlphaA`、`coreCells`、`mixedCells`、`interfaceWidth`、`negativePopulations`、`limitedCells`。最后两项分别是当前负分布数、最近一次碰撞的保正修正格数，不是累计次数。两相 `maxMach` 取监测时刻的最大值。
+两相 legacy 入口按指定物理速度作半步力修正，出口逐方向复制上游 A/B 分布。颜色梯度 velocityPressure 重构混合分布，入口指定 A 分数，出口复制上游 A 分数。两相 `lbm_solver` 在初始时刻及监测步打印 `massA/B`、`momentum`、`maxAlphaA`、`coreCells`、`mixedCells`、`interfaceWidth`、`negativePopulations`、`limitedCells`。最后两项分别是当前负分布数、最近一次碰撞的保正修正格数，不是累计次数。两相 `maxMach` 取监测时刻的最大值。
 
 观察液滴时，用 ParaView 查看固定色标 [0,1] 的 `alpha.A`。质量不变不代表液滴仍存在，需结合 `coreCells`（A 相分数大于 0.5 的格数）与相场图判断。`cases/droplet2d` 显式设置 `recoloring 0.65`；设置为 0 可对照不锐化的结果。模型和诊断限制见 [LBM.md](LBM.md) 第 4 节。
 
@@ -292,7 +314,7 @@ result/openfoam/geometry_displacement/
 | `rhoA`、`rhoB` | 两相组分密度 |
 | `alpha.A`、`alpha.B` | 密度分数 `rhoA/(rhoA+rhoB)` 和其补数，作为本模型的饱和度代理量 |
 | `phase` | 两相序参量 `(rhoA-rhoB)/(rhoA+rhoB)` |
-| `pBulk` | 两相 Shan–Chen 均匀体相压强近似，详见 LBM.md |
+| `pBulk` | 均匀体相压强。Shan-Chen 含伪势项，颜色梯度模型等于 `p=rho/3`，均不含完整界面应力 |
 
 未启用 SI 的旧案例仍输出无量纲场，时间目录名为计算步数；SI 单相案例输出米、秒、m/s、kg/m³、Pa，涡量/散度为 1/s，时间目录名为物理秒数。
 不同本征密度流体的真实体积饱和度不能直接等同于密度分数；纯相中保留的微量另一组分也不会被强行截成 0 或 1。

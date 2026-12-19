@@ -115,9 +115,14 @@ void fields(Solver& solver, int nz) {
 }
 
 template<class Config>
-void configure(Config& c, CollisionModel model, double ta, double tb) {
+void configure(Config& c, CollisionModel model, TwoPhaseModel phase, double ta, double tb) {
     c.collision_model = model;
-    c.interaction_strength = c.wall_adhesion_strength = c.recoloring_strength = 0;
+    c.phase_model = phase;
+    if (phase == TwoPhaseModel::ColorGradient) {
+        c.recoloring_strength = 0.7;
+    } else {
+        c.interaction_strength = c.wall_adhesion_strength = c.recoloring_strength = 0;
+    }
     c.rho_low = 0;
     c.inlet_velocity = 0.02;
     c.tau_a = ta;
@@ -177,17 +182,19 @@ int main() {
     try {
         for (auto model : {CollisionModel::BGK, CollisionModel::MRT}) {
             for (int q : {9, 19, 27}) counterflow(model, q);
-            for (double tb : {0.8, 1.2}) {
-                TwoPhaseConfig a;
-                configure(a, model, 0.8, tb);
-                TwoPhaseSolver s(11, 11, a);
-                fields(s, 1);
-                for (auto lattice : {Lattice3DModel::D3Q19, Lattice3DModel::D3Q27}) {
-                    TwoPhaseConfig3D b;
-                    configure(b, model, 0.8, tb);
-                    b.lattice_model = lattice;
-                    TwoPhaseSolver3D t(11, 11, 11, b);
-                    fields(t, 11);
+            for (auto phase : {TwoPhaseModel::ShanChen, TwoPhaseModel::ColorGradient}) {
+                for (double tb : {0.8, 1.2}) {
+                    TwoPhaseConfig a;
+                    configure(a, model, phase, 0.8, tb);
+                    TwoPhaseSolver s(11, 11, a);
+                    fields(s, 1);
+                    for (auto lattice : {Lattice3DModel::D3Q19, Lattice3DModel::D3Q27}) {
+                        TwoPhaseConfig3D b;
+                        configure(b, model, phase, 0.8, tb);
+                        b.lattice_model = lattice;
+                        TwoPhaseSolver3D t(11, 11, 11, b);
+                        fields(t, 11);
+                    }
                 }
             }
         }
