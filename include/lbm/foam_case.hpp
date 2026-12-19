@@ -30,6 +30,7 @@ struct FoamCase {
     std::vector<std::array<double, 3>> pressure_probes;
     double reference_area = 0.0; // 三维力系数参考面积（格子单位）；0 沿用 L^2
     int force_start = -1; // 非负时从该步开始逐步采样升阻力
+    int channel_start = -1; // 非负时逐步采样周期平板通道
 };
 
 struct FoamRunSummary {

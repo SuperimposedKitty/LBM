@@ -1,0 +1,18 @@
+FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    location "system";
+    object lbmDict;
+}
+model singlePhase;
+lattice D3Q27;
+collision Cumulant;
+tau 0.50048;
+lesModel WALE;
+periodicChannel true;
+wallModel Spalding;
+acceleration (0.00000162 0 0);
+channelStart 6001;
+maxMach 0.2;

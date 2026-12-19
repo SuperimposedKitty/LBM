@@ -1,4 +1,5 @@
 #include "lbm/solver3d.hpp"
+#include "channel.hpp"
 #include "les.hpp"
 #include "outer_boundary.hpp"
 
@@ -19,6 +20,8 @@ Solver3D::Solver3D(int nx, int ny, int nz, Solver3DConfig config)
     : grid_(nx, ny, nz, config.lattice_model),
       config_(config) {
     detail::validate_flow_options(config_.flow, false);
+    if (config_.flow.wall_model==WallModel::Spalding && config_.flow.wall_sample_layer>(ny-2)/2)
+        throw std::invalid_argument("Wall sampling must not cross the channel center");
     detail::validate_layer(config_.flow,nx);
     if (config_.collision_model==CollisionModel::Cumulant && config_.lattice_model!=Lattice3DModel::D3Q27)
         throw std::invalid_argument("Cumulant collision requires D3Q27.");
@@ -45,6 +48,8 @@ const Grid3D& Solver3D::grid() const {
 }
 
 void Solver3D::initialize_shear_wave(double amplitude, int mode) {
+    if (config_.flow.wall_model!=WallModel::None)
+        throw std::invalid_argument("Wall model requires channel fields");
     if (!std::isfinite(amplitude) || mode <= 0) {
         throw std::invalid_argument("Shear-wave amplitude must be finite and mode positive.");
     }
@@ -68,6 +73,8 @@ void Solver3D::initialize_shear_wave(double amplitude, int mode) {
 }
 
 void Solver3D::initialize_lid_driven_cavity(double lid_velocity) {
+    if (config_.flow.wall_model!=WallModel::None)
+        throw std::invalid_argument("Wall model requires channel fields");
     periodic_step_=false;
     if (!std::isfinite(lid_velocity)) {
         throw std::invalid_argument("Lid velocity must be finite.");
@@ -99,6 +106,8 @@ void Solver3D::initialize_lid_driven_cavity(double lid_velocity) {
 
 void Solver3D::initialize_masked_flow(
     const GeometryMask3D& mask, double inlet_velocity) {
+    if (config_.flow.wall_model!=WallModel::None)
+        throw std::invalid_argument("Wall model requires channel fields");
     if (mask.width() != grid_.nx || mask.height() != grid_.ny ||
         mask.depth() != grid_.nz) {
         throw std::invalid_argument("3D geometry dimensions must match the solver grid.");
@@ -151,6 +160,8 @@ void Solver3D::initialize_masked_flow(
 }
 
 void Solver3D::step() {
+    if (config_.flow.wall_model!=WallModel::None)
+        throw std::logic_error("Use step_masked_flow for the wall model");
     compute_macroscopic(false);
     collide(false);
     stream_periodic();
@@ -158,6 +169,8 @@ void Solver3D::step() {
 }
 
 void Solver3D::step_lid_driven_cavity(double lid_velocity) {
+    if (config_.flow.wall_model!=WallModel::None)
+        throw std::logic_error("Use step_masked_flow for the wall model");
     compute_macroscopic(true, lid_velocity);
     collide(true);
     stream_lid_driven_cavity(lid_velocity);
@@ -368,7 +381,8 @@ void Solver3D::stream_masked_flow(double inlet_velocity) {
                         const auto s = grid_.scalar_index(x,y,z);
                         const int opposite = lattice.opposite[q];
                         const double outgoing = grid_.f[grid_.dist_index(x,y,z,q)];
-                        if (config_.flow.lateral!=LateralBoundary::NoSlip && !is_outside(dx,dy,dz)) {
+                        if ((config_.flow.lateral!=LateralBoundary::NoSlip ||
+                             config_.flow.wall_model==WallModel::Spalding) && !is_outside(dx,dy,dz)) {
                             const bool sy=(dy==0 || dy==grid_.ny-1) && dy!=y;
                             const bool sz=(dz==0 || dz==grid_.nz-1) && dz!=z && !config_.flow.periodic_z;
                             const int ry=sy?y:dy, rz=sz?z:dz;
@@ -425,6 +439,8 @@ void Solver3D::stream_masked_flow(double inlet_velocity) {
             }
         }
     }
+    if (config_.flow.wall_model==WallModel::Spalding)
+        detail::apply_channel_stress(grid_,config_.tau,config_.flow.wall_sample_layer,boundary_diagnostics_);
     grid_.f.swap(grid_.f_next);
 }
 
@@ -593,6 +609,7 @@ void Solver3D::initialize_fields(const FoamSnapshot& input) {
         input.two_phase != false || input.two_dimensional != false ||
         input.cells.size() != grid_.rho.size())
         throw std::invalid_argument("Imported fields do not match solver dimensions/model.");
+    if (config_.flow.wall_model==WallModel::Spalding) detail::validate_channel(input);
     const auto& lattice=lattice3d(config_.lattice_model);
     std::size_t previous=0;
     for (const auto& link:input.wall_links) {

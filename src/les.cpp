@@ -42,7 +42,9 @@ struct Stencil {
                 // 开口用单边差分。半格固壁通过镜像速度施加无滑移，滑移面只反转法向。
                 auto sample=[&](int r) {
                     if (!solid[r]) return v[r];
-                    if (side(r,k)) return j==k?-v[id]:v[id];
+                    // 壁面模型直接传递切应力，不再用无滑移镜像重复引入切向剪切。
+                    if (side(r,k) || (k==1 && flow.wall_model==WallModel::Spalding))
+                        return j==k?-v[id]:v[id];
                     const auto wall=walls.empty()?v[r]:walls[r].velocity[j];
                     return 2*wall-v[id];
                 };

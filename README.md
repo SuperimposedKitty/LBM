@@ -55,7 +55,7 @@ cases/channel2d/
 结果写到 `result/openfoam/channel2d/lbm.foam`，不会覆盖输入案例的 `0/` 和网格。重复求解仍覆盖同名结果。
 不同输入目录的末级名称应不同，否则它们对应相同结果目录。
 
-提供十个模板：
+提供十一个模板：
 
 | 案例目录 | 模型 | 可修改内容 |
 | --- | --- | --- |
@@ -69,6 +69,7 @@ cases/channel2d/
 | `cases/hull3d` | D3Q19 单相艇体绕流 | STL/OBJ、尺寸、姿态、流速、曲面反弹 |
 | `cases/cylinderWake2d` | D2Q9 圆柱涡街 | Re=100，中心矩、滑移侧面、对流出口、升阻力与频率 |
 | `cases/sphereLes3d` | D3Q27 球体绕流 | Re=60，累积量、WALE、远场侧面、特征出口 |
+| `cases/channelWall3d` | D3Q27 周期平板通道 | 体力驱动、Spalding 壁面模型、WALE、摩擦雷诺数与剖面统计 |
 
 运行 `lbm_blockMesh` 重建网格后，需运行一次 `lbm_setFields` 应用区域初值。例如：
 `channel2d` 把圆柱写入 `0/solid`，`closed3d` 把初始速度层写入 `0/U`。
@@ -115,6 +116,35 @@ foreach ($case in "cylinderWake2d", "sphereLes3d") {
 | `forceStart` | 从指定时间起逐步统计升阻力、升力波动及涡脱落频率，未指定则不统计；须有障碍物和非零参考速度。SI 为秒。三维可用 `referenceArea` 指定投影面积（SI 为 m²），默认参考长度平方 |
 
 远场、吸收层和两种新出口都要求 `openBoundary velocityPressure;`，保留出口标量 fixedValue 作为参考值，新出口不强制定压。除对流出口外，这些选项要求均匀来流。低反射近似对正入射小扰动有效，不能保证所有流况无反射。算法和验证范围见 [LBM.md 第 17 节](LBM.md) 与 [ACCURACY.md 第 12 节](ACCURACY.md)。
+
+### 周期平板通道
+
+与旧的 `channelLes3d` 程序算例不同，`channelWall3d` 可直接改文件。下面从模板副本运行，保留原始 `0/`。第一次执行复制，后续重跑只需执行所需步骤。
+
+```powershell
+$case = ".\build\channelWall3d"
+Copy-Item -LiteralPath .\cases\channelWall3d -Destination $case -Recurse
+.\bin\lbm_blockMesh.exe -case $case
+.\bin\lbm_setFields.exe -case $case
+.\bin\lbm_checkMesh.exe -case $case
+$log = .\bin\lbm_solver.exe -case $case
+$log
+```
+
+- `periodicChannel true;` 是本求解器的专用开关：只接受完整的三维单相矩形体，x、z 方向周期，y 两端为静止平板。输入网格仍用 walls，速度为零、标量零梯度。它不解析任意 OpenFOAM cyclic patch，不支持内部障碍、入口、出口或 BFL。关闭此开关时仍按原有边界运行。
+- `wallModel Spalding;` 用近壁流体速度计算壁面应力，要求 LES，不与 `wallDamping vanDriest` 叠加。`wallSampleLayer` 默认为 1，从两壁分别向内数，不能超过流体层数的一半。改为 `wallModel none;` 并移除采样层设置可对照普通半格反弹。两种模式均可用 D3Q19 或 D3Q27，切到 D3Q19 时须把 Cumulant 改为支持的碰撞模型。
+- `setFieldsDict` 中的 `channelProfile` 在默认赋值后、区域覆盖前初始化 U。`centerSpeed` 为基准剖面中心速度，`perturbation` 为扰动幅值，均按输入速度单位。删除这个子字典可改用普通初场。
+- `channelStart 6001;` 表示从第 6001 步开始逐步采样，SI 模式填秒。零表示从第一次更新开始；省略则不统计。不要同时启用稳态提前停止。控制台输出 `ReTau`、`wallToDrive`、动量收支、各层平均速度和脉动。统计量定义见 [LBM.md](LBM.md) 第 18 节。
+
+在 ParaView 打开 `result/openfoam/channelWall3d/lbm.foam`，选 internalMesh，关闭 Skip Zero Time，添加法向 Z、z=10 的 Slice。用 `speed` 查看流向速度分层，用 `U` 的 Y 分量和发散色标观察横向扰动。结果目录只保存 OpenFOAM 数据。
+
+可选 DNS 对照：从 [Lee 与 Moser 的 Reτ≈180 数据页](https://turbulence.oden.utexas.edu/channel2015/content/Data_2015_0180.html) 取得 `LM_Channel_0180_mean_prof.dat` 和 `LM_Channel_0180_vel_fluc_prof.dat` 放在同一目录，例如 `build\channelDns`。用上面的控制台输出运行：
+
+```powershell
+$log | python .\scripts\compare_channel.py .\build\channelDns
+```
+
+脚本只依赖 Python 标准库，要求偶数个流体层，只比较 DNS 采样范围内的剖面。两种壁面模式做对照时，用不同末级目录名分别运行以保留两组结果。数值和局限见 [ACCURACY.md](ACCURACY.md) 第 13 节。
 
 ### 导入三维模型
 

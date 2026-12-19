@@ -1,4 +1,5 @@
 #include "lbm/foam_case.hpp"
+#include "channel.hpp"
 #include "voxel_mesh.hpp"
 
 #include <algorithm>
@@ -526,7 +527,8 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
               "inletProfile", "maxMach", "densityWarning", "referenceLength", "inletRampTime", "convergence",
               "pressureProbes", "inletBoundary", "twoPhaseModel", "surfaceTension",
               "lesModel","Cs","Cw","wallDamping","lateralBoundary","outletBoundary",
-              "convectionSpeed","spongeCells","spongeStrength","referenceArea","forceStart"});
+              "convectionSpeed","spongeCells","spongeStrength","referenceArea","forceStart",
+              "periodicChannel","wallModel","channelStart","wallSampleLayer"});
     const auto model = word(d, "model", "singlePhase"), lattice = word(d, "lattice", "D2Q9"),
                collision = word(d, "collision", "MRT");
     need(model == "singlePhase" || model == "twoPhase", "Unknown LBM model");
@@ -598,7 +600,23 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
     const auto damping=word(d,"wallDamping","none");
     need(damping=="none" || damping=="vanDriest","Unknown wallDamping");
     flow.wall_damping=damping=="vanDriest";
+    const auto channel=word(d,"periodicChannel","false");
+    need(channel=="true" || channel=="false","periodicChannel must be true or false");
+    const auto wall_model=word(d,"wallModel","none");
+    need(wall_model=="none" || wall_model=="Spalding","Unknown wallModel");
+    need(!d.count("wallSampleLayer") || wall_model=="Spalding","wallSampleLayer requires Spalding");
+    flow.wall_sample_layer=integer(number(d,"wallSampleLayer",1),"wallSampleLayer",true);
+    need(channel=="true" || (!d.count("wallModel") && !d.count("channelStart")),
+         "wallModel and channelStart require periodicChannel true");
+    if (channel=="true") {
+        need(!c.initial.two_dimensional && !c.initial.two_phase && open=="legacy" &&
+             wall=="halfway" && !d.count("inletRampTime") && !d.count("forceStart"),
+             "periodicChannel requires a 3D single-phase case with halfway walls and no inlet");
+        flow.periodic_x=flow.periodic_z=true;
+        if (wall_model=="Spalding") flow.wall_model=WallModel::Spalding;
+    }
     const auto lateral=word(d,"lateralBoundary","noSlip");
+    need(channel!="true" || lateral=="noSlip","periodicChannel requires lateralBoundary noSlip");
     if (lateral=="slip") flow.lateral=LateralBoundary::Slip;
     else if (lateral=="farField") flow.lateral=LateralBoundary::FarField;
     else need(lateral=="noSlip","Unknown lateralBoundary");
@@ -684,6 +702,11 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
     const double requested_steps=number(control,"endTime",100)/units.time_step;
     need(near(requested_steps,std::round(requested_steps)),"endTime must be a multiple of deltaT");
     c.steps = integer(std::round(requested_steps), "endTime/deltaT");
+    if (d.count("channelStart")) {
+        const double start=number(d,"channelStart",0)/units.time_step;
+        need(start>=0 && start<c.steps,"channelStart must be within the simulation");
+        c.channel_start=std::max(1,static_cast<int>(std::ceil(start)));
+    }
     if (d.count("forceStart")) {
         const double start=number(d,"forceStart",0)/units.time_step;
         need(!c.initial.two_phase && start>=0 && start<c.steps,"forceStart requires a single-phase sampling window");
@@ -713,6 +736,7 @@ void configure(FoamCase &c, const std::filesystem::path &path) {
         s.force_tolerance=number(settings,"forceTolerance",s.force_tolerance);
         s.validate();
         need(!s.enabled || !c.initial.two_phase,"Steady-state termination currently requires singlePhase");
+        need(!s.enabled || c.channel_start<0,"Disable steady termination for channel statistics");
     }
 }
 } // namespace
@@ -782,7 +806,11 @@ static FoamCase load_case(const std::filesystem::path &path, bool regenerate) {
     for (const auto &p : mesh.patches)
         if (p.count && p.type == "patch")
             open = true;
-    std::array<int, 3> pad{open ? 0 : 1, 1, s.two_dimensional ? 0 : 1}, n{};
+    const bool channel=c.single3d.flow.periodic_x;
+    need(!channel || (!open && !has_solid && !std::filesystem::exists(path/"constant"/"lbmGeometry")),
+         "periodicChannel requires a closed rectangular template without solid masks or geometry");
+    std::array<int, 3> pad{open || channel ? 0 : 1, 1, s.two_dimensional || channel ? 0 : 1}, n{};
+    if (channel) s.periodic={true,false,true};
     std::size_t total = 1;
     for (int d = 0; d < 3; ++d) {
         n[d] =
@@ -797,6 +825,8 @@ static FoamCase load_case(const std::filesystem::path &path, bool regenerate) {
     s.ny = n[1];
     s.nz = n[2];
     const auto& outer=c.single.flow;
+    need(!channel || outer.wall_sample_layer<=(s.ny-2)/2,
+         "wallSampleLayer must not cross the channel center");
     need(outer.sponge_cells<s.nx-1,"Sponge must leave two cells upstream");
     need(open || (outer.outlet==OutletBoundary::Pressure && !outer.sponge_cells &&
                   outer.lateral!=LateralBoundary::FarField),"Selected boundary requires an open case");
@@ -998,6 +1028,7 @@ static FoamCase load_case(const std::filesystem::path &path, bool regenerate) {
         if (id%s.nx>=static_cast<std::size_t>(s.nx-1-outer.sponge_cells))
             need(!s.cells[id].solid,"Sponge overlaps an obstacle; shorten spongeCells");
     }
+    if (channel) detail::validate_channel(s);
     sample_pressure_probes(c.initial,c.pressure_probes);
     if (regenerate) {
         detail::report_mesh(c);
@@ -1140,6 +1171,13 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
         static_cast<int>(std::min(static_cast<double>(c.steps),std::ceil(c.inlet_ramp_steps))));
     ConvergenceMonitor convergence(settings);
     FoamRunSummary summary;
+    detail::ChannelStatistics channel_stats;
+    if (c.channel_start>=0) {
+        need(single && c.channel_start>=1 && c.single3d.flow.periodic_x && c.single3d.flow.periodic_z &&
+             c.single3d.flow.lateral==LateralBoundary::NoSlip && !c.convergence.enabled &&
+             c.channel_start<=c.steps,"Channel statistics require a periodic channel and sampling window");
+        detail::validate_channel(c.initial);
+    }
     auto pressure_diagnostics=[&]([[maybe_unused]] const FieldReport& report) {
         if constexpr (single) {
             summary.pressure_min=c.initial.units.pressure(report.rho_min);
@@ -1198,6 +1236,8 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
     double compute_seconds=0, boundary_exchange=0, wall_exchange=0;
     for (int step = 1; step <= c.steps; ++step) {
         auto tick=std::chrono::steady_clock::now();
+        if constexpr (std::is_same_v<SolverType,Solver3D>)
+            if (step==c.channel_start) channel_stats.begin(solver.grid());
         if constexpr (std::is_same_v<SolverType, Solver> || std::is_same_v<SolverType, Solver3D>)
             solver.step_masked_flow(c.inlet_velocity*(c.inlet_ramp_steps>0?
                 0.5*(1-std::cos(3.14159265358979323846*std::min(1.0,step/c.inlet_ramp_steps))):1));
@@ -1217,6 +1257,9 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
             summary.maximum_mach=std::max(summary.maximum_mach,mach);
             need(mach<=c.max_mach,"Computed Mach exceeds maxMach; reduce deltaT/velocity");
             const auto& d=solver.boundary_diagnostics();
+            if constexpr (std::is_same_v<SolverType,Solver3D>)
+                if (c.channel_start>=0 && step>=c.channel_start)
+                    channel_stats.observe(grid,c.single3d,d);
             boundary_exchange+=d.mass_exchange;
             wall_exchange+=d.wall_mass_exchange;
             summary.drag=d.obstacle_force[0]/force_scale;
@@ -1287,6 +1330,7 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
         }
         if (summary.converged) break;
     }
+    if (c.channel_start>=0) channel_stats.report(std::cout,c.single3d.tau);
     if (!lift_samples.empty()) {
         double mean=0, variance=0;
         for (double v:lift_samples) mean+=v;
@@ -1495,7 +1539,7 @@ void set_fields_case(const std::filesystem::path &path) {
     const auto mesh = mesh_read(path);
     const bool physical=std::filesystem::exists(path/"constant"/"lbmProperties");
     auto d = dictionary(path / "system" / "setFieldsDict");
-    known(d, {"defaultFieldValues", "regions"});
+    known(d, {"defaultFieldValues", "regions","channelProfile"});
     std::map<std::string, Field> fields;
     std::map<std::string, int> components;
     auto assign = [&](const Tokens &tokens, const std::vector<std::size_t> &selected) {
@@ -1525,6 +1569,34 @@ void set_fields_case(const std::filesystem::path &path) {
     for (std::size_t i = 0; i < mesh.centers.size(); ++i)
         all.push_back(i);
     assign(required(d, "defaultFieldValues"), all);
+    if (d.count("channelProfile")) {
+        const auto config=dictionary(path/"system"/"lbmDict");
+        need(!mesh.two_d && word(config,"periodicChannel","false")=="true" && fields.count("U"),
+             "channelProfile requires a periodic 3D channel and U in defaultFieldValues");
+        const auto profile=Cursor(d.at("channelProfile")).dict();
+        known(profile,{"centerSpeed","perturbation"});
+        const double speed=number(profile,"centerSpeed",-1), b=number(profile,"perturbation",0);
+        need(speed>0 && b>=0,"Invalid channel profile speed or perturbation");
+        Vec lo=mesh.centers.front(),hi=lo;
+        for (const auto& p:mesh.centers) for (int a=0;a<3;++a) {
+            lo[a]=std::min(lo[a],p[a]); hi[a]=std::max(hi[a],p[a]);
+        }
+        Vec length{};
+        for (int a=0;a<3;++a) length[a]=hi[a]-lo[a]+mesh.spacing[a];
+        constexpr double pi=3.14159265358979323846;
+        for (auto i:all) {
+            const auto& p=mesh.centers[i];
+            const double x=2*pi*(p[0]-lo[0])/length[0],z=2*pi*(p[2]-lo[2])/length[2];
+            const double r=(2*p[1]-lo[1]-hi[1])/length[1],a=1-r*r;
+            // 横截面流函数产生反向涡对；奇对称项打破中心面约束，两壁扰动均为零。
+            const double v=b*(1+.45*std::cos(x));
+            const double phase=2*z-x;
+            const double psi=std::sin(z)+.2*std::sin(3*z+x)+.4*r*std::sin(phase);
+            fields.at("U").data[i]={speed*std::pow(a,1./7)+b*a*std::cos(2*z+r),
+                v*a*a*(std::cos(z)+.6*std::cos(3*z+x)+.8*r*std::cos(phase)),
+                v*length[2]/(pi*length[1])*(4*r*a*psi-.4*a*a*std::sin(phase))};
+        }
+    }
     Cursor regions(required(d, "regions"));
     regions.expect("(");
     while (!regions.take(")")) {

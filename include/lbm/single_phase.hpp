@@ -14,6 +14,7 @@ enum class OpenBoundaryModel { Legacy, VelocityPressure };
 enum class LesModel { None, Smagorinsky, WALE, DynamicSmagorinsky };
 enum class LateralBoundary { NoSlip, Slip, FarField };
 enum class OutletBoundary { Pressure, Convective, Characteristic };
+enum class WallModel { None, Spalding };
 
 struct SinglePhaseOptions {
     // 体积力 F 与加速度 a 分开给定，总力密度为 F + rho*a，均使用格子单位。
@@ -34,6 +35,8 @@ struct SinglePhaseOptions {
     double convection_speed = 0.05;
     int sponge_cells = 0;
     double sponge_strength = 0.05;
+    WallModel wall_model = WallModel::None;
+    int wall_sample_layer = 1; // 从两侧壁面分别向内数的流体层号
 };
 
 struct BoundaryDiagnostics {
@@ -56,6 +59,13 @@ struct WallNode {
 
 namespace detail {
 inline void validate_flow_options(const SinglePhaseOptions& o, bool two_d) {
+    if (o.wall_sample_layer<1 || (o.wall_model==WallModel::None && o.wall_sample_layer!=1))
+        throw std::invalid_argument("Invalid wall sample layer");
+    if (o.wall_model==WallModel::Spalding &&
+        (two_d || !o.periodic_x || !o.periodic_z || o.interpolated_walls ||
+         o.lateral!=LateralBoundary::NoSlip || o.open_boundary!=OpenBoundaryModel::Legacy ||
+         o.wall_damping || o.les==LesModel::None))
+        throw std::invalid_argument("Spalding requires a 3D periodic LES channel without wall damping");
     if (!(o.smagorinsky>0 && o.smagorinsky<=1 && o.wale>0 && o.wale<=1) ||
         (o.wall_damping && o.les==LesModel::None))
         throw std::invalid_argument("Invalid LES coefficients or wall damping without LES");

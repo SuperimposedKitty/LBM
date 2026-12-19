@@ -1,0 +1,19 @@
+FoamFile
+{
+    version 2.0;
+    format ascii;
+    class dictionary;
+    location "system";
+    object setFieldsDict;
+}
+defaultFieldValues
+(
+    volVectorFieldValue U (0 0 0)
+    volScalarFieldValue rho 1
+);
+channelProfile
+{
+    centerSpeed 0.062;
+    perturbation 0.008;
+}
+regions ();

@@ -52,6 +52,7 @@ add_library(lbm
     src/triangle_surface.cpp
     src/voxel_mesh.cpp
     src/les.cpp
+    src/channel.cpp
     src/pressure_probes.cpp
     src/openfoam.cpp
     src/collision.cpp
@@ -182,6 +183,13 @@ foreach(tool lbm_blockMesh lbm_setFields lbm_solver lbm_refineCase lbm_surfaceCh
     configure_lbm_target(${tool})
 endforeach()
 if(BUILD_TESTING)
+    add_executable(lbm_channel_tests tests/channel.cpp)
+    target_link_libraries(lbm_channel_tests PRIVATE lbm)
+    target_include_directories(lbm_channel_tests PRIVATE src)
+    target_compile_definitions(lbm_channel_tests PRIVATE LBM_CASES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/cases")
+    configure_lbm_target(lbm_channel_tests)
+    add_test(NAME lbm_channel COMMAND $<TARGET_FILE:lbm_channel_tests>)
+
     add_executable(lbm_les_tests tests/les.cpp)
     target_link_libraries(lbm_les_tests PRIVATE lbm)
     configure_lbm_target(lbm_les_tests)
