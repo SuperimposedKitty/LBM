@@ -9,6 +9,9 @@
 /cases/**/.lbm-mesh-work/
 /output/
 
+# Local development plans
+/计划/
+
 # Python cache files
 __pycache__/
 *.py[cod]
