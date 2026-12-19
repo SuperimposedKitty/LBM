@@ -162,7 +162,8 @@ void validate_initial_snapshot(const FoamSnapshot& s) {
         any=true;
         if(c.porosity<=0 || c.porosity>1 || (s.two_dimensional&&c.velocity[2]!=0))
             throw std::invalid_argument("Invalid initial porosity/velocity");
-        if(s.two_phase && std::abs(c.rho-c.rho_a-c.rho_b)>1e-10*std::max(1.0,c.rho))
+        if(s.two_phase && (c.rho_a+c.rho_b<=0 ||
+                          std::abs(c.rho-c.rho_a-c.rho_b)>1e-10*std::max(1.0,c.rho)))
             throw std::invalid_argument("Initial component densities do not sum to rho");
         const auto x=i%static_cast<std::size_t>(s.nx);
         if(c.boundary==1 && (x!=0 || s.nx<2 || s.cells[i+1].solid))

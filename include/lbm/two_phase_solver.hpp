@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lbm/openfoam.hpp"
+#include "lbm/two_phase_diagnostics.hpp"
 
 #include "lbm/collision.hpp"
 #include "lbm/geometry_mask.hpp"
@@ -57,6 +58,7 @@ struct TwoPhaseDiagnostics {
     double porous_max_pore_speed = 0.0;
     double interaction_force_balance_x = 0.0;
     double interaction_force_balance_y = 0.0;
+    PhaseMonitor phase{};
 };
 
 class TwoPhaseSolver {
@@ -108,6 +110,7 @@ private:
     std::vector<std::uint8_t> solid_;
     std::vector<GeometryCell> geometry_cells_;
     bool geometry_displacement_initialized_ = false;
+    std::size_t limited_cells_ = 0;
     double interaction_force_balance_x_ = 0.0;
     double interaction_force_balance_y_ = 0.0;
 
@@ -117,16 +120,14 @@ private:
     static double psi(double rho);
     static double equilibrium(int direction, double rho, double ux, double uy);
 
-    void compute_macroscopic();
-    void compute_forces();
+    void compute_macroscopic(bool open);
+    void compute_forces(bool initializing, bool open);
     void collide();
     void recolor();
     void stream();
     void apply_inlet_outlet();
-    void apply_geometry_inlet_outlet();
     void set_equilibrium_cell(int x, int y, double rho_a, double rho_b, double ux, double uy);
     bool is_porous_column(int x) const;
-    double permeability_from_porosity(double porosity) const;
     bool is_outside(int x, int y) const;
 };
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lbm/openfoam.hpp"
+#include "lbm/two_phase_diagnostics.hpp"
 
 #include "lbm/collision3d.hpp"
 #include "lbm/geometry_mask3d.hpp"
@@ -51,6 +52,7 @@ struct TwoPhaseDiagnostics3D {
     double interaction_force_balance_x = 0.0;
     double interaction_force_balance_y = 0.0;
     double interaction_force_balance_z = 0.0;
+    PhaseMonitor phase{};
 };
 
 class TwoPhaseSolver3D {
@@ -104,6 +106,7 @@ private:
     std::vector<std::uint8_t> solid_;
     std::vector<GeometryCell> geometry_cells_;
     bool geometry_initialized_ = false;
+    std::size_t limited_cells_ = 0;
     std::array<double, 3> interaction_force_balance_{};
 
     std::size_t scalar_index(int x, int y, int z) const;
@@ -118,13 +121,12 @@ private:
         double ux,
         double uy,
         double uz);
-    void compute_macroscopic();
-    void compute_forces();
+    void compute_macroscopic(bool open);
+    void compute_forces(bool initializing, bool open);
     void collide();
     void recolor();
     void stream();
     void apply_geometry_boundaries();
-    double permeability_from_porosity(double porosity) const;
     bool is_outside(int x, int y, int z) const;
 };
 

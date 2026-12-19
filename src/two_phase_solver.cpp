@@ -1,4 +1,5 @@
 #include "lbm/two_phase_solver.hpp"
+#include "two_phase_common.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,14 +13,6 @@ namespace {
 
 constexpr double min_density = 1.0e-12;
 constexpr double pi = 3.14159265358979323846;
-
-double local_density(const std::vector<double>& f, int base) {
-    double rho = 0.0;
-    for (int q = 0; q < D2Q9::q; ++q) {
-        rho += f[base + q];
-    }
-    return rho;
-}
 
 } // namespace
 
@@ -49,8 +42,8 @@ TwoPhaseSolver::TwoPhaseSolver(int nx, int ny, TwoPhaseConfig config)
         config_.collision_model, config_.tau_a, config_.mrt);
     detail::validate_collision_parameters(
         config_.collision_model, config_.tau_b, config_.mrt);
-    if (config_.rho_high <= 0.0 || config_.rho_low <= 0.0) {
-        throw std::invalid_argument("rho_high and rho_low must be positive.");
+    if (!detail::valid_phase_densities(config_.rho_high, config_.rho_low)) {
+        throw std::invalid_argument("Phase densities must be nonnegative with a finite positive sum.");
     }
     if (config_.wall_adhesion_strength < 0.0) {
         throw std::invalid_argument("wall_adhesion_strength must be non-negative.");
@@ -121,13 +114,16 @@ bool TwoPhaseSolver::solid_at(int x, int y) const {
 }
 
 void TwoPhaseSolver::initialize_capillary_displacement() {
-    geometry_displacement_initialized_ = false;
-    geometry_cells_.clear();
+    geometry_displacement_initialized_ = true;
+    geometry_cells_.assign(rho_.size(), GeometryCell::Fluid);
     for (int y = 0; y < ny_; ++y) {
         for (int x = 0; x < nx_; ++x) {
             const int s = scalar_index(x, y);
             // 细管上下边界视为固体壁面，内部初始全部填充蓝色被驱替相。
             solid_[s] = y == 0 || y == ny_ - 1 ? 1 : 0;
+            if (solid_[s]) geometry_cells_[s] = GeometryCell::Solid;
+            else if (x == 0) geometry_cells_[s] = GeometryCell::Inlet;
+            else if (x == nx_ - 1) geometry_cells_[s] = GeometryCell::Outlet;
             // 中间多孔介质不作为固体堵塞，而是用孔隙度和阻力项表示亚网格孔道。
             porosity_[s] = solid_[s] ? 0.0 :
                 (is_porous_column(x) ? config_.porous_porosity : config_.free_flow_porosity);
@@ -138,7 +134,7 @@ void TwoPhaseSolver::initialize_capillary_displacement() {
         }
     }
     apply_inlet_outlet();
-    compute_macroscopic();
+    compute_forces(true, true);
 }
 
 void TwoPhaseSolver::initialize_geometry_displacement(const GeometryMask& mask) {
@@ -187,8 +183,7 @@ void TwoPhaseSolver::initialize_geometry_displacement(const GeometryMask& mask) 
                 x, y, rho_a, rho_b, inlet ? config_.inlet_velocity : 0.0, 0.0);
         }
     }
-    apply_geometry_inlet_outlet();
-    compute_macroscopic();
+    compute_forces(true, true);
 }
 
 void TwoPhaseSolver::initialize_droplet_impact(
@@ -225,28 +220,26 @@ void TwoPhaseSolver::initialize_droplet_impact(
                 x, y, rho_a, rho_b, initial_ux * droplet_fraction, initial_uy * droplet_fraction);
         }
     }
-    compute_macroscopic();
+    compute_forces(true, false);
 }
 
 void TwoPhaseSolver::step() {
-    // 两相更新：求宏观量 -> 计算相互作用力 -> 带力碰撞 -> 迁移 -> 入口/出口边界。
-    compute_macroscopic();
-    compute_forces();
+    if (!geometry_displacement_initialized_)
+        throw std::logic_error("Initialize capillary or geometry before open two-phase steps.");
+    // 已缓存当前时间层的物理速度和力；迁移后一次性构造下一时间层。
     collide();
     recolor();
     stream();
     apply_inlet_outlet();
-    compute_macroscopic();
+    compute_macroscopic(true);
 }
 
 void TwoPhaseSolver::step_closed() {
     // 封闭域更新不施加入口/出口，只依赖固壁反弹和体力演化。
-    compute_macroscopic();
-    compute_forces();
     collide();
     recolor();
     stream();
-    compute_macroscopic();
+    compute_macroscopic(false);
 }
 
 void TwoPhaseSolver::run(int steps) {
@@ -256,7 +249,6 @@ void TwoPhaseSolver::run(int steps) {
     for (int i = 0; i < steps; ++i) {
         step();
     }
-    compute_macroscopic();
 }
 
 void TwoPhaseSolver::run_closed(int steps) {
@@ -266,11 +258,11 @@ void TwoPhaseSolver::run_closed(int steps) {
     for (int i = 0; i < steps; ++i) {
         step_closed();
     }
-    compute_macroscopic();
 }
 
 TwoPhaseDiagnostics TwoPhaseSolver::diagnostics() const {
     TwoPhaseDiagnostics d{};
+    d.phase.limited_cells = limited_cells_;
     double weighted_interface = 0.0;
     double weighted_centroid_y = 0.0;
     double injected_mass = 0.0;
@@ -285,6 +277,8 @@ TwoPhaseDiagnostics TwoPhaseSolver::diagnostics() const {
             }
             d.mass_a += rho_a_[s];
             d.mass_b += rho_b_[s];
+            detail::monitor_cell(d.phase, s, x, y, 0, nx_, ny_, D2Q9::q,
+                {ux_[s], uy_[s]}, rho_a_, rho_b_, solid_, fa_, fb_);
             const double speed = std::sqrt(ux_[s] * ux_[s] + uy_[s] * uy_[s]);
             d.max_speed = std::max(d.max_speed, speed);
             if (porosity_[s] > 0.0 && porosity_[s] < config_.free_flow_porosity) {
@@ -404,7 +398,7 @@ double TwoPhaseSolver::equilibrium(int direction, double rho, double ux, double 
     return detail::equilibrium(direction, rho, ux, uy);
 }
 
-void TwoPhaseSolver::compute_macroscopic() {
+void TwoPhaseSolver::compute_macroscopic(bool open) {
     for (int y = 0; y < ny_; ++y) {
         for (int x = 0; x < nx_; ++x) {
             const int s = scalar_index(x, y);
@@ -431,23 +425,24 @@ void TwoPhaseSolver::compute_macroscopic() {
                 momentum_y += static_cast<double>(D2Q9::cy[q]) * (fa + fb);
             }
 
-            if (rho_a <= 0.0 || rho_b <= 0.0 || !std::isfinite(rho_a) || !std::isfinite(rho_b)) {
-                throw std::runtime_error("Non-physical two-phase density encountered.");
+            if (!detail::valid_phase_densities(rho_a, rho_b)) {
+                throw std::runtime_error("Non-physical two-phase density at cell " +
+                                         std::to_string(s) + ": A=" + std::to_string(rho_a) +
+                                         ", B=" + std::to_string(rho_b));
             }
 
             rho_a_[s] = rho_a;
             rho_b_[s] = rho_b;
             rho_[s] = rho_a + rho_b;
-            const double total_fx = force_ax_[s] + force_bx_[s];
-            const double total_fy = force_ay_[s] + force_by_[s];
-            // 半步力修正使速度与带力 LBM 的时间中心一致。
-            ux_[s] = (momentum_x + 0.5 * total_fx) / rho_[s];
-            uy_[s] = (momentum_y + 0.5 * total_fy) / rho_[s];
+            ux_[s] = momentum_x / rho_[s];
+            uy_[s] = momentum_y / rho_[s];
         }
     }
+    compute_forces(false, open);
 }
 
-void TwoPhaseSolver::compute_forces() {
+void TwoPhaseSolver::compute_forces(bool initializing, bool open) {
+    if (initializing) limited_cells_ = 0;
     std::fill(force_ax_.begin(), force_ax_.end(), 0.0);
     std::fill(force_ay_.begin(), force_ay_.end(), 0.0);
     std::fill(force_bx_.begin(), force_bx_.end(), 0.0);
@@ -509,7 +504,8 @@ void TwoPhaseSolver::compute_forces() {
     for (int y = 0; y < ny_; ++y) {
         for (int x = 0; x < nx_; ++x) {
             const int s = scalar_index(x, y);
-            if (solid_[s]) {
+            if (!open || (geometry_cells_[s] != GeometryCell::Inlet &&
+                          geometry_cells_[s] != GeometryCell::Outlet)) {
                 continue;
             }
             for (int q = 1; q < D2Q9::q; ++q) {
@@ -599,32 +595,27 @@ void TwoPhaseSolver::compute_forces() {
             force_ay_[s] += config_.body_force_y * rho_a_[s] / total_rho;
             force_by_[s] += config_.body_force_y * rho_b_[s] / total_rho;
 
-            if (porosity_[s] > 0.0 && porosity_[s] < config_.free_flow_porosity) {
-                const double permeability = permeability_from_porosity(porosity_[s]);
-                const double viscosity =
-                    D2Q9::cs2 * (0.5 * (config_.tau_a + config_.tau_b) - 0.5);
-                const double pore_ux = ux_[s] / porosity_[s];
-                const double pore_uy = uy_[s] / porosity_[s];
-                const double pore_speed = std::sqrt(pore_ux * pore_ux + pore_uy * pore_uy);
-                const double darcy_coeff =
-                    config_.darcy_drag_scale * viscosity / std::max(permeability, min_density);
-                const double forchheimer_coeff =
-                    config_.forchheimer_drag_scale / std::sqrt(std::max(permeability, min_density));
-                const double drag_x =
-                    -rho_[s] * (darcy_coeff + forchheimer_coeff * pore_speed) * pore_ux;
-                const double drag_y =
-                    -rho_[s] * (darcy_coeff + forchheimer_coeff * pore_speed) * pore_uy;
-                // 多孔介质项是 REV 尺度的 Darcy/Forchheimer 阻力，再按组分占比分配给 A/B。
-                force_ax_[s] += drag_x * rho_a_[s] / total_rho;
-                force_ay_[s] += drag_y * rho_a_[s] / total_rho;
-                force_bx_[s] += drag_x * rho_b_[s] / total_rho;
-                force_by_[s] += drag_y * rho_b_[s] / total_rho;
+            detail::PhaseCell cell{rho_a_[s], rho_b_[s], {ux_[s], uy_[s]},
+                {force_ax_[s], force_ay_[s]}, {force_bx_[s], force_by_[s]}};
+            const bool prescribed = initializing || (open && geometry_cells_[s] == GeometryCell::Inlet);
+            cell.center_velocity(config_, porosity_[s], prescribed);
+            ux_[s] = cell.u[0];
+            uy_[s] = cell.u[1];
+            force_ax_[s] = cell.force_a[0];
+            force_ay_[s] = cell.force_a[1];
+            force_bx_[s] = cell.force_b[0];
+            force_by_[s] = cell.force_b[1];
+            if (prescribed) {
+                const auto base = dist_index(x, y, 0);
+                detail::subtract_half_source(fa_.data() + base, detail::guo_source(ux_[s], uy_[s], force_ax_[s], force_ay_[s]), D2Q9::q);
+                detail::subtract_half_source(fb_.data() + base, detail::guo_source(ux_[s], uy_[s], force_bx_[s], force_by_[s]), D2Q9::q);
             }
         }
     }
 }
 
 void TwoPhaseSolver::collide() {
+    limited_cells_ = 0;
     for (int y = 0; y < ny_; ++y) {
         for (int x = 0; x < nx_; ++x) {
             const int s = scalar_index(x, y);
@@ -642,11 +633,14 @@ void TwoPhaseSolver::collide() {
                 ux_[s], uy_[s], force_ax_[s], force_ay_[s]);
             const detail::D2Q9Population source_b = detail::guo_source(
                 ux_[s], uy_[s], force_bx_[s], force_by_[s]);
+            const detail::PhaseCell cell{rho_a_[s], rho_b_[s], {ux_[s], uy_[s]},
+                {force_ax_[s], force_ay_[s]}, {force_bx_[s], force_by_[s]}};
+            const auto v = cell.equilibrium_velocity(detail::flow_lattice2d(),
+                population_a.data(), config_.tau_a, config_.tau_b);
             detail::collide_population(
                 population_a,
                 rho_a_[s],
-                ux_[s],
-                uy_[s],
+                v[0], v[1],
                 config_.tau_a,
                 config_.collision_model,
                 config_.mrt,
@@ -655,13 +649,14 @@ void TwoPhaseSolver::collide() {
             detail::collide_population(
                 population_b,
                 rho_b_[s],
-                ux_[s],
-                uy_[s],
+                v[0], v[1],
                 config_.tau_b,
                 config_.collision_model,
                 config_.mrt,
                 source_b,
                 1.0 / config_.tau_b);
+            limited_cells_ += detail::limit_populations(
+                D2Q9::q, population_a, population_b, rho_a_[s]);
             for (int q = 0; q < D2Q9::q; ++q) {
                 fa_[dist_index(x, y, q)] = population_a[q];
                 fb_[dist_index(x, y, q)] = population_b[q];
@@ -705,82 +700,13 @@ void TwoPhaseSolver::recolor() {
                 if (solid_[neighbor]) {
                     continue;
                 }
-                grad_x += D2Q9::w[q] * phase[neighbor] * static_cast<double>(D2Q9::cx[q]);
-                grad_y += D2Q9::w[q] * phase[neighbor] * static_cast<double>(D2Q9::cy[q]);
+                grad_x += D2Q9::w[q] * (phase[neighbor] - phase[s]) * static_cast<double>(D2Q9::cx[q]);
+                grad_y += D2Q9::w[q] * (phase[neighbor] - phase[s]) * static_cast<double>(D2Q9::cy[q]);
             }
 
-            const double grad_norm = std::sqrt(grad_x * grad_x + grad_y * grad_y);
-            if (grad_norm <= 1.0e-12) {
-                continue;
-            }
-
-            const double total_rho = std::max(rho_[s], min_density);
-            const double ratio_a = std::clamp(rho_a_[s] / total_rho, 0.0, 1.0);
-            const double ratio_b = 1.0 - ratio_a;
-            if (ratio_a < 0.04 || ratio_a > 0.96) {
-                continue;
-            }
-            const double strength = config_.recoloring_strength * ratio_a * ratio_b * total_rho;
-
-            std::array<double, D2Q9::q> total_f{};
-            std::array<double, D2Q9::q> recolored_a{};
-            double recolored_mass_a = 0.0;
-            for (int q = 0; q < D2Q9::q; ++q) {
-                const int k = dist_index(x, y, q);
-                total_f[q] = fa_[k] + fb_[k];
-                if (total_f[q] <= min_density) {
-                    continue;
-                }
-
-                double directional_alignment = 0.0;
-                if (q > 0) {
-                    const double dir_norm = std::sqrt(
-                        static_cast<double>(D2Q9::cx[q] * D2Q9::cx[q] +
-                                            D2Q9::cy[q] * D2Q9::cy[q]));
-                    directional_alignment =
-                        (static_cast<double>(D2Q9::cx[q]) * grad_x +
-                         static_cast<double>(D2Q9::cy[q]) * grad_y) /
-                        (dir_norm * grad_norm);
-                }
-
-                const double correction = strength * D2Q9::w[q] * directional_alignment;
-                recolored_a[q] =
-                    std::clamp(ratio_a * total_f[q] + correction, 0.0, total_f[q]);
-                recolored_mass_a += recolored_a[q];
-            }
-
-            if (recolored_mass_a > min_density) {
-                const double target_mass_a = rho_a_[s];
-                const double factor = target_mass_a / recolored_mass_a;
-                for (int q = 0; q < D2Q9::q; ++q) {
-                    recolored_a[q] = std::clamp(recolored_a[q] * factor, 0.0, total_f[q]);
-                }
-
-                double corrected_mass_a = 0.0;
-                for (double value : recolored_a) {
-                    corrected_mass_a += value;
-                }
-                double residual = target_mass_a - corrected_mass_a;
-                if (std::abs(residual) > 1.0e-12) {
-                    double capacity = 0.0;
-                    for (int q = 0; q < D2Q9::q; ++q) {
-                        capacity += residual > 0.0 ? total_f[q] - recolored_a[q] : recolored_a[q];
-                    }
-                    if (capacity > min_density) {
-                        for (int q = 0; q < D2Q9::q; ++q) {
-                            const double share =
-                                residual > 0.0 ? total_f[q] - recolored_a[q] : recolored_a[q];
-                            recolored_a[q] += residual * share / capacity;
-                        }
-                    }
-                }
-            }
-
-            for (int q = 0; q < D2Q9::q; ++q) {
-                const int k = dist_index(x, y, q);
-                fa_[k] = std::clamp(recolored_a[q], 0.0, total_f[q]);
-                fb_[k] = total_f[q] - fa_[k];
-            }
+            const auto base = dist_index(x, y, 0);
+            detail::recolor_cell(detail::flow_lattice2d(), fa_.data() + base, fb_.data() + base,
+                rho_a_[s], rho_b_[s], {grad_x, grad_y}, config_.recoloring_strength);
         }
     }
 }
@@ -818,35 +744,6 @@ void TwoPhaseSolver::stream() {
 }
 
 void TwoPhaseSolver::apply_inlet_outlet() {
-    if (geometry_displacement_initialized_) {
-        apply_geometry_inlet_outlet();
-        return;
-    }
-
-    for (int y = 1; y < ny_ - 1; ++y) {
-        // 左边界固定为红色注入相入口，持续把 A 相推入细管。
-        set_equilibrium_cell(
-            0, y, config_.rho_high, config_.rho_low, config_.inlet_velocity, 0.0);
-
-        // 右边界采用零梯度式出口：复制近出口处的密度和受限速度。
-        const int source_base = dist_index(nx_ - 2, y, 0);
-        const double rho_a = std::max(local_density(fa_, source_base), config_.rho_low);
-        const double rho_b = std::max(local_density(fb_, source_base), config_.rho_low);
-        double momentum_x = 0.0;
-        double momentum_y = 0.0;
-        for (int q = 0; q < D2Q9::q; ++q) {
-            const double f = fa_[source_base + q] + fb_[source_base + q];
-            momentum_x += static_cast<double>(D2Q9::cx[q]) * f;
-            momentum_y += static_cast<double>(D2Q9::cy[q]) * f;
-        }
-        const double rho = rho_a + rho_b;
-        const double ux = std::clamp(momentum_x / std::max(rho, min_density), -0.08, 0.08);
-        const double uy = std::clamp(momentum_y / std::max(rho, min_density), -0.08, 0.08);
-        set_equilibrium_cell(nx_ - 1, y, rho_a, rho_b, ux, uy);
-    }
-}
-
-void TwoPhaseSolver::apply_geometry_inlet_outlet() {
     for (int y = 0; y < ny_; ++y) {
         for (int x = 0; x < nx_; ++x) {
             const GeometryCell cell = geometry_cells_[scalar_index(x, y)];
@@ -859,23 +756,11 @@ void TwoPhaseSolver::apply_geometry_inlet_outlet() {
                 continue;
             }
 
-            // 出口复制内侧相邻单元的密度和速度，形成近似零梯度开边界。
-            const int source_base = dist_index(x - 1, y, 0);
-            const double rho_a = std::max(local_density(fa_, source_base), config_.rho_low);
-            const double rho_b = std::max(local_density(fb_, source_base), config_.rho_low);
-            double momentum_x = 0.0;
-            double momentum_y = 0.0;
-            for (int q = 0; q < D2Q9::q; ++q) {
-                const double f = fa_[source_base + q] + fb_[source_base + q];
-                momentum_x += static_cast<double>(D2Q9::cx[q]) * f;
-                momentum_y += static_cast<double>(D2Q9::cy[q]) * f;
-            }
-            const double rho = rho_a + rho_b;
-            const double ux =
-                std::clamp(momentum_x / std::max(rho, min_density), -0.08, 0.08);
-            const double uy =
-                std::clamp(momentum_y / std::max(rho, min_density), -0.08, 0.08);
-            set_equilibrium_cell(x, y, rho_a, rho_b, ux, uy);
+            // 与三维一致，复制上游全部分布，保留非平衡应力和组分通量。
+            const int source = dist_index(x - 1, y, 0);
+            const int target = dist_index(x, y, 0);
+            std::copy_n(fa_.data() + source, D2Q9::q, fa_.data() + target);
+            std::copy_n(fb_.data() + source, D2Q9::q, fb_.data() + target);
         }
     }
 }
@@ -897,15 +782,6 @@ void TwoPhaseSolver::set_equilibrium_cell(
 
 bool TwoPhaseSolver::is_porous_column(int x) const {
     return x >= config_.porous_start_x && x < config_.porous_end_x;
-}
-
-double TwoPhaseSolver::permeability_from_porosity(double porosity) const {
-    const double eps = std::clamp(porosity, 0.05, 1.0);
-    const double solid_fraction = std::max(1.0 - eps, 1.0e-6);
-    const double pore_diameter = std::max(config_.porous_pore_diameter, 1.0);
-    // Kozeny-Carman 型等效渗透率，把孔隙尺度参数映射到格点尺度阻力。
-    return pore_diameter * pore_diameter * eps * eps * eps /
-           (180.0 * solid_fraction * solid_fraction);
 }
 
 bool TwoPhaseSolver::is_outside(int x, int y) const {
@@ -932,10 +808,6 @@ FoamSnapshot TwoPhaseSolver::openfoam_snapshot() const {
         if (geometry_cells_.size() == snapshot.cells.size()) {
             cell.boundary = geometry_cells_[i] == GeometryCell::Inlet ? 1 :
                             (geometry_cells_[i] == GeometryCell::Outlet ? 2 : 0);
-        } else if (!cell.solid) {
-            // 细管两端为开放边界；封闭液滴案例在这两列均为固体。
-            const auto x = i % static_cast<std::size_t>(nx_);
-            cell.boundary = x == 0 ? 1 : (x == static_cast<std::size_t>(nx_ - 1) ? 2 : 0);
         }
     }
     return snapshot;
@@ -964,6 +836,7 @@ void TwoPhaseSolver::initialize_fields(const FoamSnapshot& input) {
             }
         }
     }
+    compute_forces(true, true);
 }
 
 } // namespace lbm

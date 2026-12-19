@@ -142,6 +142,25 @@ int main() {
             }
             lbm::block_mesh_case(path);
             check(read(path / "0" / "U") == original_u, "blockMesh overwrote initial field");
+            if (std::string(name) == "displacement3d") {
+                // 从磁盘读入严格纯相，验证入口与内部场不需要人为垫底密度。
+                const auto field = path / "0" / "alpha.A";
+                const auto original = read(field);
+                for (const auto* fraction : {"0", "1"}) {
+                    auto pure = replaced(original, "0.9803921568627451", fraction);
+                    write(field, replaced(pure, "0.0196078431372549", fraction));
+                    const auto c = lbm::read_foam_case(path);
+                    const auto& s = c.initial;
+                    lbm::TwoPhaseSolver3D solver(s.nx, s.ny, s.nz, c.two3d);
+                    solver.initialize_fields(s);
+                    solver.run(3);
+                    const auto d = solver.diagnostics();
+                    check((*fraction == '0' ? d.mass_a : d.mass_b) == 0, "Pure field contaminated");
+                }
+                write(field, replaced(original, "0.9803921568627451", "1.01"));
+                rejects([&] { lbm::read_foam_case(path); });
+                write(field, original);
+            }
             // 手工修改 0/U 后无需重编译，初始化必须保留非零的两个速度分量。
             if (std::string(name) == "channel2d") {
                 write(path / "0" / "U", replaced(original_u, "internalField uniform (0 0 0)",

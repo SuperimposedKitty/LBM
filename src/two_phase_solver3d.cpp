@@ -1,4 +1,5 @@
 #include "lbm/two_phase_solver3d.hpp"
+#include "two_phase_common.hpp"
 
 #include "lbm/grid3d.hpp"
 
@@ -44,8 +45,8 @@ TwoPhaseSolver3D::TwoPhaseSolver3D(
         config_.collision_model, config_.tau_a, config_.mrt);
     detail::validate_collision_parameters3d(
         config_.collision_model, config_.tau_b, config_.mrt);
-    if (config_.rho_high <= 0.0 || config_.rho_low <= 0.0) {
-        throw std::invalid_argument("Three-dimensional phase densities must be positive.");
+    if (!detail::valid_phase_densities(config_.rho_high, config_.rho_low)) {
+        throw std::invalid_argument("Phase densities must be nonnegative with a finite positive sum.");
     }
     if (config_.droplet_interface_width <= 0.0) {
         throw std::invalid_argument("Three-dimensional droplet interface width must be positive.");
@@ -167,7 +168,7 @@ void TwoPhaseSolver3D::initialize_droplet_impact(
             }
         }
     }
-    compute_macroscopic();
+    compute_forces(true, false);
 }
 
 void TwoPhaseSolver3D::initialize_geometry_displacement(
@@ -220,8 +221,7 @@ void TwoPhaseSolver3D::initialize_geometry_displacement(
             }
         }
     }
-    apply_geometry_boundaries();
-    compute_macroscopic();
+    compute_forces(true, true);
 }
 
 void TwoPhaseSolver3D::step() {
@@ -229,22 +229,18 @@ void TwoPhaseSolver3D::step() {
         throw std::logic_error(
             "initialize_geometry_displacement must be called before open 3D steps.");
     }
-    compute_macroscopic();
-    compute_forces();
     collide();
     recolor();
     stream();
     apply_geometry_boundaries();
-    compute_macroscopic();
+    compute_macroscopic(true);
 }
 
 void TwoPhaseSolver3D::step_closed() {
-    compute_macroscopic();
-    compute_forces();
     collide();
     recolor();
     stream();
-    compute_macroscopic();
+    compute_macroscopic(false);
 }
 
 void TwoPhaseSolver3D::run(int steps) {
@@ -267,6 +263,7 @@ void TwoPhaseSolver3D::run_closed(int steps) {
 
 TwoPhaseDiagnostics3D TwoPhaseSolver3D::diagnostics() const {
     TwoPhaseDiagnostics3D diagnostics{};
+    diagnostics.phase.limited_cells = limited_cells_;
     double weight_sum = 0.0;
     double pore_speed_sum = 0.0;
     std::size_t porous_cells = 0;
@@ -280,6 +277,8 @@ TwoPhaseDiagnostics3D TwoPhaseSolver3D::diagnostics() const {
                 }
                 diagnostics.mass_a += rho_a_[s];
                 diagnostics.mass_b += rho_b_[s];
+                detail::monitor_cell(diagnostics.phase, s, x, y, z, nx_, ny_, q_,
+                    {velocity_[0][s], velocity_[1][s], velocity_[2][s]}, rho_a_, rho_b_, solid_, fa_, fb_);
                 const double speed =
                     std::sqrt(
                         velocity_[0][s] * velocity_[0][s] +
@@ -402,7 +401,7 @@ void TwoPhaseSolver3D::set_equilibrium_cell(
     }
 }
 
-void TwoPhaseSolver3D::compute_macroscopic() {
+void TwoPhaseSolver3D::compute_macroscopic(bool open) {
     const auto& lattice = lattice3d(config_.lattice_model);
     for (int z = 0; z < nz_; ++z) {
         for (int y = 0; y < ny_; ++y) {
@@ -430,26 +429,25 @@ void TwoPhaseSolver3D::compute_macroscopic() {
                     momentum[1] += lattice.cy[q] * total;
                     momentum[2] += lattice.cz[q] * total;
                 }
-                if (rho_a <= 0.0 || rho_b <= 0.0 || !std::isfinite(rho_a) ||
-                    !std::isfinite(rho_b)) {
-                    throw std::runtime_error(
-                        "Non-physical density encountered in TwoPhaseSolver3D.");
+                if (!detail::valid_phase_densities(rho_a, rho_b)) {
+                    throw std::runtime_error("Non-physical two-phase density at cell " +
+                                             std::to_string(s) + ": A=" + std::to_string(rho_a) +
+                                             ", B=" + std::to_string(rho_b));
                 }
                 rho_a_[s] = rho_a;
                 rho_b_[s] = rho_b;
                 rho_[s] = rho_a + rho_b;
                 for (int axis = 0; axis < 3; ++axis) {
-                    velocity_[axis][s] =
-                        (momentum[axis] +
-                         0.5 * (force_a_[axis][s] + force_b_[axis][s])) /
-                        rho_[s];
+                    velocity_[axis][s] = momentum[axis] / rho_[s];
                 }
             }
         }
     }
+    compute_forces(false, open);
 }
 
-void TwoPhaseSolver3D::compute_forces() {
+void TwoPhaseSolver3D::compute_forces(bool initializing, bool open) {
+    if (initializing) limited_cells_ = 0;
     const auto& lattice = lattice3d(config_.lattice_model);
     for (int axis = 0; axis < 3; ++axis) {
         std::fill(force_a_[axis].begin(), force_a_[axis].end(), 0.0);
@@ -506,12 +504,13 @@ void TwoPhaseSolver3D::compute_forces() {
     }
 
     // x 方向开放边界外采用零法向梯度虚拟储液层。
-    if (geometry_initialized_) {
+    if (open) {
         for (int z = 0; z < nz_; ++z) {
             for (int y = 0; y < ny_; ++y) {
                 for (int x = 0; x < nx_; ++x) {
                     const std::size_t s = scalar_index(x, y, z);
-                    if (solid_[s]) {
+                    if (geometry_cells_[s] != GeometryCell::Inlet &&
+                        geometry_cells_[s] != GeometryCell::Outlet) {
                         continue;
                     }
                     for (int q = 1; q < q_; ++q) {
@@ -602,35 +601,23 @@ void TwoPhaseSolver3D::compute_forces() {
                     }
                 }
 
-                if (porosity_[s] > 0.0 &&
-                    porosity_[s] < config_.free_flow_porosity) {
-                    const double permeability =
-                        permeability_from_porosity(porosity_[s]);
-                    const double viscosity =
-                        Lattice3DDescriptor::cs2 *
-                        (0.5 * (config_.tau_a + config_.tau_b) - 0.5);
-                    std::array<double, 3> pore_velocity{};
-                    double pore_speed_squared = 0.0;
-                    for (int axis = 0; axis < 3; ++axis) {
-                        pore_velocity[axis] =
-                            velocity_[axis][s] / porosity_[s];
-                        pore_speed_squared +=
-                            pore_velocity[axis] * pore_velocity[axis];
-                    }
-                    const double pore_speed = std::sqrt(pore_speed_squared);
-                    const double darcy =
-                        config_.darcy_drag_scale * viscosity /
-                        std::max(permeability, min_density);
-                    const double forchheimer =
-                        config_.forchheimer_drag_scale /
-                        std::sqrt(std::max(permeability, min_density));
-                    for (int axis = 0; axis < 3; ++axis) {
-                        const double drag =
-                            -rho_[s] * (darcy + forchheimer * pore_speed) *
-                            pore_velocity[axis];
-                        force_a_[axis][s] += drag * rho_a_[s] / total_rho;
-                        force_b_[axis][s] += drag * rho_b_[s] / total_rho;
-                    }
+                detail::PhaseCell cell{rho_a_[s], rho_b_[s], {velocity_[0][s], velocity_[1][s], velocity_[2][s]},
+                    {force_a_[0][s], force_a_[1][s], force_a_[2][s]}, {force_b_[0][s], force_b_[1][s], force_b_[2][s]}};
+                const bool prescribed = initializing || (open && geometry_cells_[s] == GeometryCell::Inlet);
+                cell.center_velocity(config_, porosity_[s], prescribed);
+                for (int k = 0; k < 3; ++k) {
+                    velocity_[k][s] = cell.u[k];
+                    force_a_[k][s] = cell.force_a[k];
+                    force_b_[k][s] = cell.force_b[k];
+                }
+                if (prescribed) {
+                    const auto base = dist_index(x, y, z, 0);
+                    detail::subtract_half_source(fa_.data() + base, detail::guo_source3d(config_.lattice_model,
+                        velocity_[0][s], velocity_[1][s], velocity_[2][s],
+                        force_a_[0][s], force_a_[1][s], force_a_[2][s]), q_);
+                    detail::subtract_half_source(fb_.data() + base, detail::guo_source3d(config_.lattice_model,
+                        velocity_[0][s], velocity_[1][s], velocity_[2][s],
+                        force_b_[0][s], force_b_[1][s], force_b_[2][s]), q_);
                 }
             }
         }
@@ -638,6 +625,7 @@ void TwoPhaseSolver3D::compute_forces() {
 }
 
 void TwoPhaseSolver3D::collide() {
+    limited_cells_ = 0;
     for (int z = 0; z < nz_; ++z) {
         for (int y = 0; y < ny_; ++y) {
             for (int x = 0; x < nx_; ++x) {
@@ -667,13 +655,15 @@ void TwoPhaseSolver3D::collide() {
                     force_b_[0][s],
                     force_b_[1][s],
                     force_b_[2][s]);
+                const detail::PhaseCell cell{rho_a_[s], rho_b_[s], {velocity_[0][s], velocity_[1][s], velocity_[2][s]},
+                    {force_a_[0][s], force_a_[1][s], force_a_[2][s]}, {force_b_[0][s], force_b_[1][s], force_b_[2][s]}};
+                const auto v = cell.equilibrium_velocity(lattice3d(config_.lattice_model),
+                    population_a.data(), config_.tau_a, config_.tau_b);
                 detail::collide_population3d(
                     config_.lattice_model,
                     population_a,
                     rho_a_[s],
-                    velocity_[0][s],
-                    velocity_[1][s],
-                    velocity_[2][s],
+                    v[0], v[1], v[2],
                     config_.tau_a,
                     config_.collision_model,
                     config_.mrt,
@@ -683,14 +673,14 @@ void TwoPhaseSolver3D::collide() {
                     config_.lattice_model,
                     population_b,
                     rho_b_[s],
-                    velocity_[0][s],
-                    velocity_[1][s],
-                    velocity_[2][s],
+                    v[0], v[1], v[2],
                     config_.tau_b,
                     config_.collision_model,
                     config_.mrt,
                     source_b,
                     1.0 / config_.tau_b);
+                limited_cells_ += detail::limit_populations(
+                    q_, population_a, population_b, rho_a_[s]);
                 for (int q = 0; q < q_; ++q) {
                     fa_[dist_index(x, y, z, q)] = population_a[q];
                     fb_[dist_index(x, y, z, q)] = population_b[q];
@@ -733,90 +723,15 @@ void TwoPhaseSolver3D::recolor() {
                         continue;
                     }
                     gradient[0] +=
-                        lattice.w[q] * phase[neighbor] * lattice.cx[q];
+                        lattice.w[q] * (phase[neighbor] - phase[s]) * lattice.cx[q];
                     gradient[1] +=
-                        lattice.w[q] * phase[neighbor] * lattice.cy[q];
+                        lattice.w[q] * (phase[neighbor] - phase[s]) * lattice.cy[q];
                     gradient[2] +=
-                        lattice.w[q] * phase[neighbor] * lattice.cz[q];
+                        lattice.w[q] * (phase[neighbor] - phase[s]) * lattice.cz[q];
                 }
-                const double gradient_norm =
-                    std::sqrt(
-                        gradient[0] * gradient[0] +
-                        gradient[1] * gradient[1] +
-                        gradient[2] * gradient[2]);
-                if (gradient_norm <= 1.0e-12) {
-                    continue;
-                }
-                const double total_rho = std::max(rho_[s], min_density);
-                const double ratio_a =
-                    std::clamp(rho_a_[s] / total_rho, 0.0, 1.0);
-                if (ratio_a < 0.04 || ratio_a > 0.96) {
-                    continue;
-                }
-                const double strength =
-                    config_.recoloring_strength * ratio_a *
-                    (1.0 - ratio_a) * total_rho;
-                detail::D3Population total{};
-                detail::D3Population recolored{};
-                double recolored_mass = 0.0;
-                for (int q = 0; q < q_; ++q) {
-                    const std::size_t k = dist_index(x, y, z, q);
-                    total[q] = fa_[k] + fb_[k];
-                    if (total[q] <= min_density) {
-                        continue;
-                    }
-                    const double direction_norm = std::sqrt(
-                        static_cast<double>(
-                            lattice.cx[q] * lattice.cx[q] +
-                            lattice.cy[q] * lattice.cy[q] +
-                            lattice.cz[q] * lattice.cz[q]));
-                    const double alignment =
-                        q == 0
-                            ? 0.0
-                            : (lattice.cx[q] * gradient[0] +
-                               lattice.cy[q] * gradient[1] +
-                               lattice.cz[q] * gradient[2]) /
-                                  (direction_norm * gradient_norm);
-                    recolored[q] = std::clamp(
-                        ratio_a * total[q] +
-                            strength * lattice.w[q] * alignment,
-                        0.0,
-                        total[q]);
-                    recolored_mass += recolored[q];
-                }
-                if (recolored_mass > min_density) {
-                    const double factor = rho_a_[s] / recolored_mass;
-                    for (int q = 0; q < q_; ++q) {
-                        recolored[q] =
-                            std::clamp(recolored[q] * factor, 0.0, total[q]);
-                    }
-                }
-                double corrected_mass = 0.0;
-                for (int q = 0; q < q_; ++q) {
-                    corrected_mass += recolored[q];
-                }
-                const double residual = rho_a_[s] - corrected_mass;
-                if (std::abs(residual) > 1.0e-12) {
-                    double capacity = 0.0;
-                    for (int q = 0; q < q_; ++q) {
-                        capacity +=
-                            residual > 0.0 ? total[q] - recolored[q]
-                                           : recolored[q];
-                    }
-                    if (capacity > min_density) {
-                        for (int q = 0; q < q_; ++q) {
-                            const double share =
-                                residual > 0.0 ? total[q] - recolored[q]
-                                               : recolored[q];
-                            recolored[q] += residual * share / capacity;
-                        }
-                    }
-                }
-                for (int q = 0; q < q_; ++q) {
-                    const std::size_t k = dist_index(x, y, z, q);
-                    fa_[k] = std::clamp(recolored[q], 0.0, total[q]);
-                    fb_[k] = total[q] - fa_[k];
-                }
+                const auto base = dist_index(x, y, z, 0);
+                detail::recolor_cell(lattice, fa_.data() + base, fb_.data() + base,
+                    rho_a_[s], rho_b_[s], gradient, config_.recoloring_strength);
             }
         }
     }
@@ -887,14 +802,6 @@ void TwoPhaseSolver3D::apply_geometry_boundaries() {
     }
 }
 
-double TwoPhaseSolver3D::permeability_from_porosity(double porosity) const {
-    const double eps = std::clamp(porosity, 0.05, 1.0);
-    const double solid_fraction = std::max(1.0 - eps, 1.0e-6);
-    const double diameter = std::max(config_.porous_pore_diameter, 1.0);
-    return diameter * diameter * eps * eps * eps /
-           (180.0 * solid_fraction * solid_fraction);
-}
-
 bool TwoPhaseSolver3D::is_outside(int x, int y, int z) const {
     return x < 0 || x >= nx_ || y < 0 || y >= ny_ || z < 0 || z >= nz_;
 }
@@ -947,6 +854,7 @@ void TwoPhaseSolver3D::initialize_fields(const FoamSnapshot& input) {
             }
         }
     }
+    compute_forces(true, true);
 }
 
 } // namespace lbm

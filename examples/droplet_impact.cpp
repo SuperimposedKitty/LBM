@@ -72,12 +72,12 @@ DropletShapeStats droplet_shape_stats(
 int main() {
     const int nx = 132;
     const int ny = 112;
-    const int steps = 4200;
+    const int steps = 4800;
     const int output_interval = 150;
     const int bottom_wall_thickness = 4;
     const double droplet_radius = 22.0;
     const double droplet_center_x = 0.5 * static_cast<double>(nx - 1);
-    const double droplet_center_y = 36.0;
+    const double droplet_center_y = 30.0;
     const double initial_droplet_uy = -0.095;
 
     lbm::TwoPhaseConfig config;
@@ -92,9 +92,9 @@ int main() {
     config.wall_adhesion_strength = 0.12;
     config.bottom_wall_thickness = bottom_wall_thickness;
     config.droplet_interface_width = 1.25;
-    config.recoloring_strength = 0.35;
-    config.bottom_wall_repulsion_strength = 1.2e-3;
-    config.bottom_wall_repulsion_range = 12;
+    config.recoloring_strength = 0.43;
+    config.bottom_wall_repulsion_strength = 0.005;
+    config.bottom_wall_repulsion_range = 9;
 
     lbm::TwoPhaseSolver solver(nx, ny, config);
     solver.initialize_droplet_impact(

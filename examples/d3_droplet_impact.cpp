@@ -22,9 +22,9 @@ int main() {
     config.wall_adhesion_strength = 0.12;
     config.bottom_wall_thickness = 2;
     config.droplet_interface_width = 1.0;
-    config.recoloring_strength = 0.5;
+    config.recoloring_strength = 0.65;
     config.bottom_wall_repulsion_strength = 0.04;
-    config.bottom_wall_repulsion_range = 3;
+    config.bottom_wall_repulsion_range = 5;
 
     lbm::TwoPhaseSolver3D solver(nx, ny, nz, config);
     solver.initialize_droplet_impact(

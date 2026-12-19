@@ -829,8 +829,7 @@ FoamCase read_foam_case(const std::filesystem::path &path) {
                 if (s.two_phase) {
                     need(word(ab, "type") == "fixedValue", "Inlet alpha.A requires fixedValue");
                     a = values(required(ab, "value"), 1, 1)[0][0];
-                    need(a > 0 && a < 1,
-                         "Two-phase inlet alpha.A must lie strictly between 0 and 1");
+                    need(a >= 0 && a <= 1, "Two-phase inlet alpha.A must lie in [0,1]");
                 }
                 if (inlet_seen)
                     need(near(c.inlet_velocity, v[0]) && near(inlet_rho, r) && near(inlet_alpha, a),
@@ -1006,12 +1005,34 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
         std::cout << '\n';
     };
     summary.maximum_mach=last.speed*std::sqrt(3.0);
+    std::size_t initial_core = 0;
+    auto print_phase = [&]([[maybe_unused]] int step) {
+        if constexpr (!single) {
+            const auto d = solver.diagnostics();
+            const auto& p = d.phase;
+            if (step == 0) initial_core = p.core_cells;
+            std::cout << std::setprecision(12) << " massA=" << d.mass_a << " massB=" << d.mass_b
+                      << " momentum=(" << p.momentum[0] << ',' << p.momentum[1]
+                      << ',' << p.momentum[2] << ") maxAlphaA=" << p.max_alpha_a
+                      << " coreCells=" << p.core_cells << " mixedCells=" << p.mixed_cells
+                      << " interfaceWidth=" << p.thickness()
+                      << " negativePopulations=" << p.negative_populations
+                      << " limitedCells=" << p.limited_cells;
+            if (initial_core && !p.core_cells)
+                std::cout << " WARNING: no remaining alpha.A > 0.5 cells";
+        }
+    };
     int previous_step=0;
     double drag_min=0, drag_max=0, lift_min=0, lift_max=0;
     std::cout << "\nDiagnostics: lattice mass/rho/Mach; dU/dRho use monitorInterval=" << monitor_interval
               << "; forceRange is the full-window Cd/Cl range\n";
     if constexpr (single)
         need(last.speed*std::sqrt(3.0)<=c.max_mach,"Initial Mach exceeds maxMach");
+    else {
+        std::cout << "step=0";
+        print_phase(0);
+        std::cout << '\n';
+    }
     print_probes(0,previous);
     auto io_start=std::chrono::steady_clock::now();
     OpenFoamWriter writer(output, previous);
@@ -1084,6 +1105,9 @@ FoamRunSummary run_case(SolverType &solver, const FoamCase &c, const std::filesy
                 if (std::max(std::abs(report.rho_max-reference_rho),
                              std::abs(report.rho_min-reference_rho))/reference_rho>c.density_warning)
                     std::cout << " WARNING: density variation exceeds densityWarning";
+            } else {
+                summary.maximum_mach = std::max(summary.maximum_mach, mach);
+                print_phase(step);
             }
             std::cout << '\n';
             print_probes(step,current);

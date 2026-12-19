@@ -15,5 +15,5 @@ tauB 1;
 interactionStrength 3;
 contactAngle 90;
 wallAdhesion 0.08;
-recoloring 0;
+recoloring 0.65;
 bodyForce (0 0 0);

@@ -241,13 +241,18 @@ ParaView 仍可用完整 `p` 场查看压力分布。
 - 可选 `0/solid` 使用单元中心的 0/1 标量掩膜；`setFieldsDict` 可用 `boxToCell`、`sphereToCell` 赋值。标为 1 的格点从输出流体网格中去除，界面使用静止反弹边界；入口和出口不能标为固体。它不改变输入 `constant/polyMesh`，也不是亚网格曲面边界。
 - `0/U`、`0/rho`（或 `0/p`）、`0/alpha.A` 支持 `uniform` 与 `nonuniform List<...>`，列表必须与输入网格单元数量一致；支持行注释、块注释、带引号的字典名。不支持 binary/gzip、宏引用、`#include`、`#codeStream` 或表达式，遇到会报错。
 - 未启用 SI 时，字段必须声明无量纲 `dimensions [0 0 0 0 0 0 0]`；几何坐标保持输入数值，**仅缩放几何不会自动标定物理单位**。SI 单相字段维度按上节设置。
-- 格子单位下 p 是理想部分压强，转换为 `rho = 3*p`；SI 换算见 LBM.md。rho 和 p 同时存在时内部与固定边界值都必须一致。两相由 rho 和 alpha.A 构造 rhoA/rhoB；入口 alpha.A 须严格位于 (0,1)，初始内部场允许 0 或 1。rhoA/rhoB、phase、pBulk 为派生输出，不是本入口的独立输入变量。
+- 格子单位下 p 是理想部分压强，转换为 `rho = 3*p`；SI 换算见 LBM.md。rho 和 p 同时存在时内部与固定边界值都必须一致。两相由 rho 和 alpha.A 构造 rhoA/rhoB；入口和内部场的 alpha.A 均允许 [0,1]，纯相无需添加极小底密度，流体总密度必须为正。rhoA/rhoB、phase、pBulk 为派生输出，不是本入口的独立输入变量。
 - `setFieldsDict` 支持 `defaultFieldValues`、`boxToCell`、`sphereToCell` 和 `volScalarFieldValue`/`volVectorFieldValue`，区域按单元中心选择，后面的区域覆盖前面的区域，保留字段的边界字典。
 
 修改 `system/controlDict` 的 `endTime` 和 `writeInterval` 控制计算与输出；只支持 `startTime 0`、`writeControl timeStep`。格子模式要求 `deltaT 1`；SI 模式 `endTime` 必须为正 `deltaT` 的整数倍，`writeInterval` 始终为步数。
 修改 `system/lbmDict` 可选择 singlePhase/twoPhase、D2Q9/D3Q19/D3Q27、BGK/MRT、tau/tauA/tauB。
 两相另支持 interactionStrength、bodyForce、contactAngle、wallAdhesion、recoloring、poreDiameter、darcyDrag、forchheimerDrag；单相支持 Guo 体力/加速度，但暂不支持多孔阻力。
-宏观初始场被重建为平衡分布（带力单相加半步源项修正），因此本入口是初始化求解，**不是保存全部分布函数的精确断点续算**。
+
+两相入口按指定物理速度作半步力修正，出口逐方向复制上游 A/B 分布。两相 `lbm_solver` 在初始时刻及监测步打印 `massA/B`、`momentum`、`maxAlphaA`、`coreCells`、`mixedCells`、`interfaceWidth`、`negativePopulations`、`limitedCells`。最后两项分别是当前负分布数、最近一次碰撞的保正修正格数，不是累计次数。两相 `maxMach` 取监测时刻的最大值。
+
+观察液滴时，用 ParaView 查看固定色标 [0,1] 的 `alpha.A`。质量不变不代表液滴仍存在，需结合 `coreCells`（A 相分数大于 0.5 的格数）与相场图判断。`cases/droplet2d` 显式设置 `recoloring 0.65`；设置为 0 可对照不锐化的结果。模型和诊断限制见 [LBM.md](LBM.md) 第 4 节。
+
+宏观初始场被重建为平衡分布（带力单相和两相均作半步源项修正），因此本入口是初始化求解，**不是保存全部分布函数的精确断点续算**。
 
 安装了 OpenFOAM 时，也可以使用其 `blockMesh -case ...` 和 `setFields -case ...` 准备符合上述范围的 ASCII 文件，再运行 `lbm_solver`。
 本项目不依赖 OpenFOAM 安装；所实现语法参考 [blockMesh 文档](https://doc.cfd.direct/openfoam/user-guide-v14/blockmesh) 和 [场文件说明](https://www.openfoam.com/documentation/user-guide/2-openfoam-cases/2-2-basic-inputoutput-file-format)。
@@ -352,7 +357,7 @@ lbm::Solver3DConfig config_3d;
 config_3d.collision_model = lbm::CollisionModel::BGK;
 ```
 
-数值测试不生成仿真结果；OpenFOAM 格式测试在 `build/openfoam_test_output` 下保留小网格验证文件：
+可单独运行 `bin/lbm_two_phase_tests.exe` 检查不同松弛时间的动量、体力、纯相、出口、多孔阻力和长期静滴。数值测试不生成仿真结果；OpenFOAM 格式测试在 `build/openfoam_test_output` 下保留小网格验证文件：
 
 ```powershell
 .\scripts\test_vs2022.bat
